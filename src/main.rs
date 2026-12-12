@@ -778,6 +778,31 @@ fn sha256_file(path: &Path) -> io::Result<String> {
 /// the ZIP locally first, then transfer
 /// it to the NAS in one copy: zipping directly onto SMB would mean
 /// many small compressed writes over the network and partial files.
+/// Compression choice per source file (pure, unit-tested).
+/// Already-compressed formats are Stored without Deflate to save
+/// CPU (re-compressing them gains almost nothing); everything
+/// else, including .fdb, is Deflated. A .fdb therefore stays
+/// readable directly by POS2000 FDB Stats from the outer ZIP.
+/// Note the converse: backing up an already-zipped POS backup
+/// (.zip source) produces a zip-inside-zip the exporter cannot
+/// read directly; monitor the .fdb itself for POS2000 use.
+fn compression_method_for(source: &Path) -> zip::CompressionMethod {
+    const STORED_EXTENSIONS: &[&str] = &[
+        "zip", "7z", "rar", "gz", "bz2", "xz", "zst", "jpg", "jpeg", "png", "gif",
+        "webp", "mp4", "mkv", "mov", "avi", "mp3", "flac", "ogg", "pdf", "docx",
+        "xlsx", "pptx", "epub",
+    ];
+    let extension = source
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if STORED_EXTENSIONS.contains(&extension.as_str()) {
+        zip::CompressionMethod::Stored
+    } else {
+        zip::CompressionMethod::Deflated
+    }
+}
+
 fn write_zip(source: &Path, zip_path: &Path) -> io::Result<(u64, String)> {
     let entry_name = source
         .file_name()
@@ -787,7 +812,8 @@ fn write_zip(source: &Path, zip_path: &Path) -> io::Result<(u64, String)> {
     let output = File::create(zip_path)?;
     let mut writer = zip::ZipWriter::new(output);
     let options = zip::write::SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated);
+        .compression_method(compression_method_for(source))
+        .large_file(true);
     writer
         .start_file(entry_name, options)
         .map_err(io::Error::other)?;
@@ -913,6 +939,13 @@ fn sync_one_file_inner(
         label,
         nas_folder.display()
     ));
+    if source_file.is_dir() {
+        logger.log(&format!(
+            "[{}] Source is a folder; folder backup is not supported in this version (one regular file per pair), skipping this pair.",
+            label
+        ));
+        return false;
+    }
     if !source_file.is_file() {
         logger.log(&format!(
             "[{}] Source file not found, skipping.",
@@ -1101,9 +1134,9 @@ fn sync_one_file_inner(
 #[cfg(windows)]
 fn select_paths(current: Option<&Config>) -> Option<Config> {
     let mut file_dialog = rfd::FileDialog::new()
-        .set_title("Select database backup file(s) (.fdb) - Ctrl/Shift click for multiple")
-        .add_filter("Firebird backup (*.fdb)", &["fdb"])
-        .add_filter("All files", &["*"]);
+        .set_title("Select backup file(s), any file type - Ctrl/Shift click for multiple")
+        .add_filter("All files (*.*)", &["*"])
+        .add_filter("Firebird backup (*.fdb)", &["fdb"]);
     if let Some(dir) = current
         .and_then(|c| c.pairs.first())
         .and_then(|p| p.source_file.parent())
@@ -1182,12 +1215,1270 @@ fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+// ---------------------------------------------------------------------
+// Autostart architecture (0.2): resident from Windows logon via a
+// Task Scheduler task, deliberately NOT a Windows Service.
+//
+// Why not a service: SMB destination access relies on the logged-in
+// user's saved Windows credentials / mapped drives, and first-run
+// configuration needs interactive dialogs. A SYSTEM service runs in
+// session 0 with neither the user's credentials nor a desktop, so
+// it could not reach the NAS shares this program syncs to. A task
+// triggered at user logon runs in the user's session with the
+// user's credentials: sign-in is the correct "boot" point for this
+// SMB design. This program therefore does not run before logon.
+//
+// The task runs the exe with --background (console hidden, log file
+// unchanged), at limited run level (no admin), restarts on failure,
+// and ignores new instances; a named mutex additionally guarantees
+// a single resident watcher. The task definition contains only the
+// exe path and --background; no credentials are stored anywhere.
+// ---------------------------------------------------------------------
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const AUTOSTART_TASK_NAME: &str = "POS Backup Watcher";
+const SINGLE_INSTANCE_MUTEX: &str = r"Local\pos-backup-watcher-single-instance";
+#[cfg_attr(windows, allow(dead_code))]
+const LOCK_FILE_NAME: &str = "pos-backup-watcher.lock";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutostartAction {
+    Install,
+    Uninstall,
+    Status,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CliArgs {
+    once: bool,
+    configure: bool,
+    background: bool,
+    autostart: Option<AutostartAction>,
+    verify_autostart: bool,
+    settings: bool,
+    help: bool,
+    version: bool,
+}
+
+/// Pure argument parsing (unit-tested). Unknown arguments are an
+/// error naming the argument; main prints help and exits 2.
+fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<CliArgs, String> {
+    let mut parsed = CliArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--once" => parsed.once = true,
+            "--configure" => parsed.configure = true,
+            "--background" => parsed.background = true,
+            "--install-autostart" => parsed.autostart = Some(AutostartAction::Install),
+            "--uninstall-autostart" => parsed.autostart = Some(AutostartAction::Uninstall),
+            "--autostart-status" => parsed.autostart = Some(AutostartAction::Status),
+            "--verify-autostart" => parsed.verify_autostart = true,
+            "--settings" => parsed.settings = true,
+            "--help" | "-h" => parsed.help = true,
+            "--version" | "-V" => parsed.version = true,
+            other => return Err(other.to_string()),
+        }
+    }
+    Ok(parsed)
+}
+
+/// Parse the first-run autostart prompt answer. Empty (just Enter),
+/// "y" and "yes" accept (the prompt shows [Y/n]); "n"/"no" and
+/// anything unrecognised decline, so a typo never installs a task
+/// the user did not mean to install.
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_prompt_answer(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn xml_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Task Scheduler XML for the logon task (pure, unit-tested):
+/// ONLOGON trigger for the current user, limited run level,
+/// restart on failure every 1 minute up to 3 times, ignore new
+/// instances, no execution time limit, start only if a network is
+/// available, action = exe path + --background with the exe folder
+/// as working directory. Paths are XML-escaped; spaces in the exe
+/// path need no quoting inside <Command> (Task Scheduler takes the
+/// element text as the program path).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn autostart_task_xml(exe_path: &Path, working_dir: &Path, user_id: Option<&str>) -> String {
+    let user_element = match user_id {
+        Some(user) => format!("<UserId>{}</UserId>", xml_escape(user)),
+        None => String::new(),
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+         <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+         <RegistrationInfo><Description>POS Backup Watcher: resident backup sync to NAS (SMB) from Windows logon.</Description><URI>\\{task}</URI></RegistrationInfo>\n\
+         <Triggers><LogonTrigger><Enabled>true</Enabled>{user}</LogonTrigger></Triggers>\n\
+         <Principals><Principal id=\"Author\">{user}<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\n\
+         <Settings>\n\
+         <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n\
+         <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+         <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+         <AllowHardTerminate>true</AllowHardTerminate>\n\
+         <StartWhenAvailable>true</StartWhenAvailable>\n\
+         <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>\n\
+         <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>\n\
+         <AllowStartOnDemand>true</AllowStartOnDemand>\n\
+         <Enabled>true</Enabled>\n\
+         <Hidden>false</Hidden>\n\
+         <RunOnlyIfIdle>false</RunOnlyIfIdle>\n\
+         <WakeToRun>false</WakeToRun>\n\
+         <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+         <Priority>7</Priority>\n\
+         <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>\n\
+         </Settings>\n\
+         <Actions Context=\"Author\"><Exec><Command>{exe}</Command><Arguments>--background</Arguments><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions>\n\
+         </Task>\n",
+        task = xml_escape(AUTOSTART_TASK_NAME),
+        user = user_element,
+        exe = xml_escape(&exe_path.display().to_string()),
+        dir = xml_escape(&working_dir.display().to_string()),
+    )
+}
+
+/// schtasks.exe reads task XML as UTF-16; write UTF-16LE with BOM
+/// (pure, unit-tested) to avoid its encoding quirks with paths
+/// containing non-ASCII characters.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// schtasks.exe argument lists (pure, unit-tested). The program is
+/// invoked directly with std::process::Command, never via a shell,
+/// so paths with spaces need no quoting here.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_install_args(xml_path: &Path) -> Vec<String> {
+    vec![
+        "/Create".to_string(),
+        "/TN".to_string(),
+        AUTOSTART_TASK_NAME.to_string(),
+        "/XML".to_string(),
+        xml_path.display().to_string(),
+        "/F".to_string(),
+    ]
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_uninstall_args() -> Vec<String> {
+    vec![
+        "/Delete".to_string(),
+        "/TN".to_string(),
+        AUTOSTART_TASK_NAME.to_string(),
+        "/F".to_string(),
+    ]
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_status_args() -> Vec<String> {
+    vec![
+        "/Query".to_string(),
+        "/TN".to_string(),
+        AUTOSTART_TASK_NAME.to_string(),
+        "/XML".to_string(),
+    ]
+}
+
+/// Extract the <Command> text from task XML returned by
+/// schtasks /Query /XML (pure, unit-tested); None if absent.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extract_task_command(xml: &str) -> Option<String> {
+    let start = xml.find("<Command>")? + "<Command>".len();
+    let end = xml[start..].find("</Command>")? + start;
+    let raw = xml[start..end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(
+        raw.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+#[cfg(windows)]
+fn current_user_id() -> Option<String> {
+    let user = std::env::var("USERNAME").ok()?;
+    if user.trim().is_empty() {
+        return None;
+    }
+    match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.trim().is_empty() => Some(format!("{}\\{}", domain, user)),
+        _ => Some(user),
+    }
+}
+
+#[cfg(windows)]
+fn run_schtasks(logger: &Logger, args: &[String]) -> Option<(bool, String)> {
+    match std::process::Command::new("schtasks.exe").args(args).output() {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if !stderr.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&stderr);
+            }
+            Some((output.status.success(), text))
+        }
+        Err(e) => {
+            logger.log(&format!("Failed to run schtasks.exe: {}", e));
+            None
+        }
+    }
+}
+
+/// Create/replace the logon task. Returns true on success.
+#[cfg(windows)]
+fn install_autostart(logger: &Logger) -> bool {
+    let exe_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(e) => {
+            logger.log(&format!("Autostart install failed: cannot locate exe: {}", e));
+            return false;
+        }
+    };
+    let working_dir = exe_path
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let xml = autostart_task_xml(&exe_path, &working_dir, current_user_id().as_deref());
+    let xml_path = std::env::temp_dir().join(format!(
+        "pos-backup-watcher-autostart-{}.xml",
+        std::process::id()
+    ));
+    if let Err(e) = fs::write(&xml_path, encode_utf16le_bom(&xml)) {
+        logger.log(&format!(
+            "Autostart install failed: cannot write task XML {}: {}",
+            xml_path.display(),
+            e
+        ));
+        return false;
+    }
+    let result = run_schtasks(logger, &schtasks_install_args(&xml_path));
+    let _ = fs::remove_file(&xml_path);
+    match result {
+        Some((true, output)) => {
+            logger.log(&format!(
+                "Autostart installed: Task Scheduler task \"{}\" runs {} --background at Windows logon. {}",
+                AUTOSTART_TASK_NAME,
+                exe_path.display(),
+                output
+            ));
+            true
+        }
+        Some((false, output)) => {
+            logger.log(&format!(
+                "Autostart install failed (schtasks.exe): {}",
+                output
+            ));
+            false
+        }
+        None => false,
+    }
+}
+
+/// Delete the logon task. Idempotent: a missing task is success.
+/// Never touches config, log, or backups.
+#[cfg(windows)]
+fn uninstall_autostart(logger: &Logger) -> bool {
+    match run_schtasks(logger, &schtasks_uninstall_args()) {
+        Some((true, output)) => {
+            logger.log(&format!(
+                "Autostart uninstalled: Task Scheduler task \"{}\" deleted. {}",
+                AUTOSTART_TASK_NAME, output
+            ));
+            true
+        }
+        Some((false, output)) => {
+            // schtasks reports an error when the task does not
+            // exist; that is the desired end state, not a failure.
+            let lower = output.to_ascii_lowercase();
+            if lower.contains("cannot find")
+                || lower.contains("does not exist")
+                || lower.contains("not found")
+            {
+                logger.log(&format!(
+                    "Autostart not installed: Task Scheduler task \"{}\" did not exist; nothing to delete.",
+                    AUTOSTART_TASK_NAME
+                ));
+                true
+            } else {
+                logger.log(&format!(
+                    "Autostart uninstall failed (schtasks.exe): {}",
+                    output
+                ));
+                false
+            }
+        }
+        None => false,
+    }
+}
+
+/// Report whether the logon task exists. Returns true if installed.
+#[cfg(windows)]
+fn autostart_status(logger: &Logger) -> bool {
+    match run_schtasks(logger, &schtasks_status_args()) {
+        Some((true, xml)) => {
+            match extract_task_command(&xml) {
+                Some(command) => logger.log(&format!(
+                    "Autostart installed: Task Scheduler task \"{}\" runs {} --background at Windows logon.",
+                    AUTOSTART_TASK_NAME, command
+                )),
+                None => logger.log(&format!(
+                    "Autostart installed: Task Scheduler task \"{}\" exists.",
+                    AUTOSTART_TASK_NAME
+                )),
+            }
+            true
+        }
+        Some((false, _)) => {
+            logger.log(&format!(
+                "Autostart not installed: Task Scheduler task \"{}\" does not exist. Install with --install-autostart.",
+                AUTOSTART_TASK_NAME
+            ));
+            false
+        }
+        None => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn install_autostart(logger: &Logger) -> bool {
+    logger.log("Autostart install is only available on Windows (Task Scheduler logon task).");
+    false
+}
+
+#[cfg(not(windows))]
+fn uninstall_autostart(logger: &Logger) -> bool {
+    logger.log("Autostart uninstall is only available on Windows (Task Scheduler logon task).");
+    false
+}
+
+#[cfg(not(windows))]
+fn autostart_status(logger: &Logger) -> bool {
+    logger.log("Autostart status is only available on Windows (Task Scheduler logon task).");
+    false
+}
+
+/// Hide this process's console window (--background, used by the
+/// logon task). Logging to the log file continues unchanged; the
+/// console mirror simply has nowhere visible to go.
+#[cfg(windows)]
+fn hide_console_window() {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    // SAFETY: GetConsoleWindow returns this process's console window
+    // handle or null when there is none; ShowWindow with SW_HIDE on
+    // that handle only changes its visibility. No pointers are
+    // dereferenced and no memory is shared.
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_console_window() {}
+
+/// Single-instance guard for watch mode, held for the process
+/// lifetime. Windows: named mutex. Other platforms: lock file next
+/// to the exe (also makes the logic testable on Linux).
+#[cfg(windows)]
+struct SingleInstanceGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: handle came from a successful CreateMutexW in
+        // acquire_single_instance_named and is closed exactly once,
+        // here, when the guard goes out of scope at process exit.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct SingleInstanceGuard {
+    lock_path: PathBuf,
+    _file: File,
+}
+
+#[cfg(not(windows))]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Ok(Some(guard)) = this process is the resident watcher;
+/// Ok(None) = another instance already holds it.
+#[cfg(windows)]
+fn acquire_single_instance_named(
+    _dir: &Path,
+    mutex_name: &str,
+) -> io::Result<Option<SingleInstanceGuard>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let wide: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: wide is a NUL-terminated UTF-16 string that outlives
+    // the call; null security attributes select the default
+    // descriptor. The returned handle is owned by the guard (or
+    // closed below when another instance already owns the mutex).
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: GetLastError reads this thread's last-error code set
+    // by the CreateMutexW call immediately above.
+    let last_error = unsafe { GetLastError() };
+    if last_error == ERROR_ALREADY_EXISTS {
+        // SAFETY: handle is a valid mutex handle from CreateMutexW
+        // above; closing our duplicate reference does not affect
+        // the instance that created the mutex first.
+        unsafe {
+            CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(SingleInstanceGuard { handle }))
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance_named(
+    dir: &Path,
+    _mutex_name: &str,
+) -> io::Result<Option<SingleInstanceGuard>> {
+    acquire_lock_file(&dir.join(LOCK_FILE_NAME))
+}
+
+#[cfg(not(windows))]
+fn acquire_lock_file(lock_path: &Path) -> io::Result<Option<SingleInstanceGuard>> {
+    for _attempt in 0..2 {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                return Ok(Some(SingleInstanceGuard {
+                    lock_path: lock_path.to_path_buf(),
+                    _file: file,
+                }));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Stale lock from a crashed instance must not block
+                // the watcher forever: if the recorded PID is gone,
+                // remove the lock and retry once.
+                let recorded_pid = fs::read_to_string(lock_path)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok());
+                let owner_alive = match recorded_pid {
+                    Some(pid) => Path::new(&format!("/proc/{}", pid)).exists(),
+                    None => true,
+                };
+                if owner_alive {
+                    return Ok(None);
+                }
+                let _ = fs::remove_file(lock_path);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+fn acquire_single_instance(dir: &Path) -> io::Result<Option<SingleInstanceGuard>> {
+    acquire_single_instance_named(dir, SINGLE_INSTANCE_MUTEX)
+}
+
+// ---------------------------------------------------------------------
+// Schedule verification (--verify-autostart and the settings
+// window's test button share this code path): prove the logon task
+// is not only registered but actually runnable.
+// ---------------------------------------------------------------------
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_run_args() -> Vec<String> {
+    vec![
+        "/Run".to_string(),
+        "/TN".to_string(),
+        AUTOSTART_TASK_NAME.to_string(),
+    ]
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn schtasks_end_args() -> Vec<String> {
+    vec![
+        "/End".to_string(),
+        "/TN".to_string(),
+        AUTOSTART_TASK_NAME.to_string(),
+    ]
+}
+
+/// Extract one XML element's text, unescaped (pure, unit-tested).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extract_xml_element(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let raw = xml[start..end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(
+        raw.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
+}
+
+/// Windows path comparison for verification (pure, unit-tested):
+/// case-insensitive, slash-insensitive, quotes and trailing
+/// backslash ignored.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn paths_equal(a: &str, b: &str) -> bool {
+    fn normalize(path: &str) -> String {
+        path.trim()
+            .trim_matches('"')
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    normalize(a) == normalize(b)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct VerifyItem {
+    name: &'static str,
+    pass: bool,
+    detail: String,
+}
+
+impl VerifyItem {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn line(&self) -> String {
+        format!(
+            "[{}] {}: {}",
+            if self.pass { "PASS" } else { "FAIL" },
+            self.name,
+            self.detail
+        )
+    }
+}
+
+/// Check a queried task XML against this exe (pure, unit-tested
+/// with schtasks /Query /XML fixtures).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn verify_task_definition(
+    xml: &str,
+    exe_path: &Path,
+    working_dir: &Path,
+) -> Vec<VerifyItem> {
+    let mut items = Vec::new();
+    let exists = xml.contains("<Task") && xml.contains("<Actions");
+    items.push(VerifyItem {
+        name: "task exists",
+        pass: exists,
+        detail: if exists {
+            format!("Task Scheduler task \"{}\" found", AUTOSTART_TASK_NAME)
+        } else {
+            format!("Task Scheduler task \"{}\" not found", AUTOSTART_TASK_NAME)
+        },
+    });
+    let logon = xml.contains("<LogonTrigger>");
+    items.push(VerifyItem {
+        name: "trigger is logon",
+        pass: logon,
+        detail: if logon {
+            "LogonTrigger present".to_string()
+        } else {
+            "no LogonTrigger in task definition".to_string()
+        },
+    });
+    let command = extract_xml_element(xml, "Command");
+    let command_ok = command
+        .as_deref()
+        .map(|c| paths_equal(c, &exe_path.display().to_string()))
+        .unwrap_or(false);
+    items.push(VerifyItem {
+        name: "action executable is this exe",
+        pass: command_ok,
+        detail: match &command {
+            Some(c) => format!("task runs {}, this exe is {}", c, exe_path.display()),
+            None => "no <Command> in task definition".to_string(),
+        },
+    });
+    let arguments = extract_xml_element(xml, "Arguments").unwrap_or_default();
+    let args_ok = arguments.split_whitespace().any(|a| a == "--background");
+    items.push(VerifyItem {
+        name: "arguments contain --background",
+        pass: args_ok,
+        detail: format!("arguments: {}", if arguments.is_empty() { "(none)" } else { &arguments }),
+    });
+    let workdir = extract_xml_element(xml, "WorkingDirectory");
+    let workdir_ok = workdir
+        .as_deref()
+        .map(|w| paths_equal(w, &working_dir.display().to_string()))
+        .unwrap_or(false);
+    items.push(VerifyItem {
+        name: "working directory is exe folder",
+        pass: workdir_ok,
+        detail: match &workdir {
+            Some(w) => format!("task working directory {}, exe folder {}", w, working_dir.display()),
+            None => "no <WorkingDirectory> in task definition".to_string(),
+        },
+    });
+    items
+}
+
+/// Count watcher startup lines in log text (pure, unit-tested).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn count_startup_lines(log_text: &str) -> usize {
+    log_text
+        .lines()
+        .filter(|line| line.contains("pos-backup-watcher ") && line.contains(" starting;"))
+        .count()
+}
+
+/// Silent task query for status display: Some(command) installed,
+/// None not installed / query failed.
+#[cfg(windows)]
+fn query_autostart_command(logger: &Logger) -> Option<Option<String>> {
+    match run_schtasks(logger, &schtasks_status_args()) {
+        Some((true, xml)) => Some(extract_task_command(&xml)),
+        _ => None,
+    }
+}
+
+/// Full verification: definition checks, then an on-demand test
+/// run when no watcher is resident. Returns (overall_pass, report
+/// lines); every line is also logged. A resident instance is never
+/// killed: the test run is skipped with reason and definition
+/// checks alone decide. A test instance is always ended and its
+/// stop confirmed; config/log/backups are never deleted.
+#[cfg(windows)]
+fn verify_autostart_report(logger: &Logger, dir: &Path) -> (bool, Vec<String>) {
+    let mut lines: Vec<String> = Vec::new();
+    let report = |logger: &Logger, lines: &mut Vec<String>, line: String| {
+        logger.log(&format!("Verify autostart: {}", line));
+        lines.push(line);
+    };
+    let exe_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(e) => {
+            report(logger, &mut lines, format!("[FAIL] locate exe: {}", e));
+            return (false, lines);
+        }
+    };
+    let xml = match run_schtasks(logger, &schtasks_status_args()) {
+        Some((true, xml)) => xml,
+        Some((false, output)) => {
+            report(
+                logger,
+                &mut lines,
+                format!(
+                    "[FAIL] task exists: Task Scheduler task \"{}\" not found ({})",
+                    AUTOSTART_TASK_NAME, output
+                ),
+            );
+            report(
+                logger,
+                &mut lines,
+                "[FAIL] overall: install first with --install-autostart or the settings window button".to_string(),
+            );
+            return (false, lines);
+        }
+        None => {
+            report(
+                logger,
+                &mut lines,
+                "[FAIL] task exists: schtasks.exe could not be run".to_string(),
+            );
+            return (false, lines);
+        }
+    };
+    let items = verify_task_definition(&xml, &exe_path, dir);
+    let definition_ok = items.iter().all(|item| item.pass);
+    for item in &items {
+        report(logger, &mut lines, item.line());
+    }
+    if !definition_ok {
+        report(
+            logger,
+            &mut lines,
+            "[FAIL] overall: task definition does not match this exe; re-install with --install-autostart".to_string(),
+        );
+        return (false, lines);
+    }
+
+    // Test-run only when no watcher is resident. Acquiring the
+    // single-instance guard proves none is; drop it before /Run so
+    // the test instance can take it.
+    match acquire_single_instance(dir) {
+        Ok(None) => {
+            report(
+                logger,
+                &mut lines,
+                "[PASS] test run skipped: a watcher instance is already resident (not killed); task definition verified".to_string(),
+            );
+            report(logger, &mut lines, "[PASS] overall".to_string());
+            (true, lines)
+        }
+        Err(e) => {
+            report(
+                logger,
+                &mut lines,
+                format!("[FAIL] test run: single-instance check failed ({})", e),
+            );
+            (false, lines)
+        }
+        Ok(Some(guard)) => {
+            drop(guard);
+            let log_path = dir.join(LOG_FILE_NAME);
+            let startups_before = fs::read_to_string(&log_path)
+                .map(|text| count_startup_lines(&text))
+                .unwrap_or(0);
+            let run_result = run_schtasks(logger, &schtasks_run_args());
+            let started = matches!(run_result, Some((true, _)));
+            if !started {
+                let output = match run_result {
+                    Some((_, output)) => output,
+                    None => "schtasks.exe could not be run".to_string(),
+                };
+                report(
+                    logger,
+                    &mut lines,
+                    format!("[FAIL] test run: schtasks /Run failed ({})", output),
+                );
+                return (false, lines);
+            }
+            // Bounded wait for the test instance's startup line.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut saw_startup = false;
+            while Instant::now() < deadline {
+                let count = fs::read_to_string(&log_path)
+                    .map(|text| count_startup_lines(&text))
+                    .unwrap_or(0);
+                if count > startups_before {
+                    saw_startup = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            report(
+                logger,
+                &mut lines,
+                if saw_startup {
+                    "[PASS] test run: task started on demand and wrote a startup line to the log".to_string()
+                } else {
+                    "[FAIL] test run: no new startup line in the log within 30s".to_string()
+                },
+            );
+            // Always end the test instance and confirm it stopped
+            // (single-instance guard free again), even on failure.
+            let end_result = run_schtasks(logger, &schtasks_end_args());
+            let end_ok = matches!(end_result, Some((true, _)));
+            let stop_deadline = Instant::now() + Duration::from_secs(15);
+            let mut stopped = false;
+            while Instant::now() < stop_deadline {
+                match acquire_single_instance(dir) {
+                    Ok(Some(guard)) => {
+                        drop(guard);
+                        stopped = true;
+                        break;
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(500)),
+                }
+            }
+            report(
+                logger,
+                &mut lines,
+                if stopped {
+                    "[PASS] test run cleanup: task ended and the test instance stopped".to_string()
+                } else {
+                    format!(
+                        "[FAIL] test run cleanup: test instance still running after schtasks /End (end_ok={}); end it in Task Scheduler",
+                        end_ok
+                    )
+                },
+            );
+            let overall = saw_startup && stopped;
+            report(
+                logger,
+                &mut lines,
+                if overall {
+                    "[PASS] overall: schedule definition verified and on-demand run proved".to_string()
+                } else {
+                    "[FAIL] overall: see failed items above".to_string()
+                },
+            );
+            (overall, lines)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn verify_autostart_report(logger: &Logger, _dir: &Path) -> (bool, Vec<String>) {
+    let line =
+        "[FAIL] autostart verification is only available on Windows (Task Scheduler logon task)"
+            .to_string();
+    logger.log(&format!("Verify autostart: {}", line));
+    (false, vec![line])
+}
+
+// ---------------------------------------------------------------------
+// Settings window (--settings, Windows): buttons for autostart
+// install / remove / test, re-selecting backup files and folders,
+// and opening the log folder. Raw Win32 via windows-sys, following
+// the pos-fdb-stats gui.rs patterns. The window never starts watch
+// mode; closing it exits cleanly. Console flags remain for
+// scripting and share the same install/uninstall/verify code.
+// ---------------------------------------------------------------------
+
+#[cfg(not(windows))]
+fn show_settings_window(logger: &Logger, _dir: &Path, _config_path: &Path) {
+    logger.log("Settings window is only available on Windows.");
+    println!("Settings window is only available on Windows.");
+}
+
+#[cfg(windows)]
+mod settings_window {
+    use super::*;
+    use std::cell::RefCell;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, UpdateWindow, DEFAULT_GUI_FONT, HBRUSH};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    const BTN_INSTALL: usize = 201;
+    const BTN_UNINSTALL: usize = 202;
+    const BTN_VERIFY: usize = 203;
+    const BTN_RESELECT: usize = 204;
+    const BTN_OPEN_LOG: usize = 205;
+    const BTN_CLOSE: usize = 206;
+    const WM_SETFONT_MSG: u32 = 0x0030;
+
+    struct SettingsState {
+        // Points at the caller's Logger; show() runs the message
+        // loop synchronously, so the Logger outlives the window.
+        logger: *const Logger,
+        dir: PathBuf,
+        config_path: PathBuf,
+        status: HWND,
+        result: HWND,
+        buttons: Vec<HWND>,
+    }
+
+    thread_local! {
+        static SETTINGS: RefCell<Option<SettingsState>> = const { RefCell::new(None) };
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        OsStr::new(text).encode_wide().chain([0]).collect()
+    }
+
+    unsafe fn set_text(hwnd: HWND, text: &str) {
+        if !hwnd.is_null() {
+            SetWindowTextW(hwnd, wide(text).as_ptr());
+        }
+    }
+
+    unsafe fn control(
+        parent: HWND,
+        class: &str,
+        label: &str,
+        style: u32,
+        id: usize,
+        rect: (i32, i32, i32, i32),
+    ) -> HWND {
+        let instance = GetModuleHandleW(null());
+        let hwnd = CreateWindowExW(
+            0,
+            wide(class).as_ptr(),
+            wide(label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            rect.0,
+            rect.1,
+            rect.2,
+            rect.3,
+            parent,
+            id as _,
+            instance,
+            null(),
+        );
+        if !hwnd.is_null() {
+            SendMessageW(
+                hwnd,
+                WM_SETFONT_MSG,
+                GetStockObject(DEFAULT_GUI_FONT) as usize,
+                1,
+            );
+        }
+        hwnd
+    }
+
+    fn with_state<R>(f: impl FnOnce(&SettingsState) -> R) -> Option<R> {
+        SETTINGS.with(|cell| cell.borrow().as_ref().map(f))
+    }
+
+    unsafe fn refresh_status() {
+        let Some((logger_ptr, status)) =
+            with_state(|state| (state.logger, state.status))
+        else {
+            return;
+        };
+        // SAFETY: logger pointer valid for the window's lifetime
+        // (see SettingsState); no RefCell borrow is held here.
+        let logger = unsafe { &*logger_ptr };
+        let text = match query_autostart_command(logger) {
+            Some(Some(command)) => format!(
+                "開機自動啟動：已安裝\r\n排程工作：{}\r\n執行檔：{} --background",
+                AUTOSTART_TASK_NAME, command
+            ),
+            Some(None) => format!(
+                "開機自動啟動：已安裝\r\n排程工作：{}",
+                AUTOSTART_TASK_NAME
+            ),
+            None => format!(
+                "開機自動啟動：未安裝\r\n排程工作：{}（尚不存在）",
+                AUTOSTART_TASK_NAME
+            ),
+        };
+        set_text(status, &text);
+    }
+
+    unsafe fn set_result(text: &str) {
+        if let Some(result) = with_state(|state| state.result) {
+            set_text(result, text);
+            UpdateWindow(result);
+        }
+    }
+
+    unsafe fn set_buttons_enabled(enabled: bool) {
+        let buttons = with_state(|state| state.buttons.clone()).unwrap_or_default();
+        for button in buttons {
+            EnableWindow(button, if enabled { 1 } else { 0 });
+        }
+    }
+
+    unsafe fn on_button(id: usize, hwnd: HWND) {
+        let Some((logger_ptr, dir, config_path)) = with_state(|state| {
+            (state.logger, state.dir.clone(), state.config_path.clone())
+        }) else {
+            return;
+        };
+        // SAFETY: logger pointer valid for the window's lifetime;
+        // no RefCell borrow is held across these calls, which may
+        // open dialogs or run schtasks for several seconds.
+        let logger = unsafe { &*logger_ptr };
+        match id {
+            BTN_INSTALL => {
+                set_buttons_enabled(false);
+                set_result("安裝中…");
+                let ok = install_autostart(logger);
+                set_result(if ok {
+                    "安裝完成：下次登入 Windows 時，備份監控會自動在背景常駐執行。\r\n建議按「測試排程」確認排程可運行。"
+                } else {
+                    "安裝失敗：詳細原因已寫入 log，請開啟 log 資料夾查看。"
+                });
+                refresh_status();
+                set_buttons_enabled(true);
+            }
+            BTN_UNINSTALL => {
+                set_buttons_enabled(false);
+                set_result("移除中…");
+                let ok = uninstall_autostart(logger);
+                set_result(if ok {
+                    "已移除開機自動啟動（或原本就未安裝）。設定、log 與備份皆未更動。"
+                } else {
+                    "移除失敗：詳細原因已寫入 log，請開啟 log 資料夾查看。"
+                });
+                refresh_status();
+                set_buttons_enabled(true);
+            }
+            BTN_VERIFY => {
+                set_buttons_enabled(false);
+                set_result("測試排程中：檢查排程定義並試跑一次，可能需要數十秒…");
+                let (ok, lines) = verify_autostart_report(logger, &dir);
+                let mut text = lines.join("\r\n");
+                text.push_str(if ok {
+                    "\r\n\r\n結論：排程可運行。"
+                } else {
+                    "\r\n\r\n結論：排程驗證未通過，請依上方 FAIL 項目處理。"
+                });
+                set_result(&text);
+                refresh_status();
+                set_buttons_enabled(true);
+            }
+            BTN_RESELECT => {
+                set_buttons_enabled(false);
+                let current = fs::read_to_string(&config_path)
+                    .ok()
+                    .map(|text| parse_config(&text).0)
+                    .filter(|config| !config.pairs.is_empty());
+                match select_paths(current.as_ref()) {
+                    Some(selected) => {
+                        match fs::write(&config_path, format_config(&selected)) {
+                            Ok(()) => {
+                                for pair in &selected.pairs {
+                                    logger.log(&format!(
+                                        "Saved config (settings window): {} -> {}",
+                                        pair.source_file.display(),
+                                        pair.nas_folder.display()
+                                    ));
+                                }
+                                set_result(
+                                    "設定已儲存。若監控程式正在背景常駐，新設定於下次啟動（重新登入或重跑排程）時生效。",
+                                );
+                            }
+                            Err(e) => {
+                                logger.log(&format!(
+                                    "Failed to save config {}: {}",
+                                    config_path.display(),
+                                    e
+                                ));
+                                set_result("設定儲存失敗，詳細原因已寫入 log。");
+                            }
+                        }
+                    }
+                    None => set_result("已取消重新選擇，設定未更動。"),
+                }
+                refresh_status();
+                set_buttons_enabled(true);
+            }
+            BTN_OPEN_LOG => {
+                // explorer.exe with the folder as a single argument;
+                // no shell, no string interpolation into a command.
+                match std::process::Command::new("explorer.exe")
+                    .arg(&dir)
+                    .spawn()
+                {
+                    Ok(_) => set_result("已開啟 log 資料夾。"),
+                    Err(e) => {
+                        logger.log(&format!("Failed to open log folder {}: {}", dir.display(), e));
+                        set_result("開啟 log 資料夾失敗，詳細原因已寫入 log。");
+                    }
+                }
+            }
+            BTN_CLOSE => {
+                DestroyWindow(hwnd);
+            }
+            _ => {}
+        }
+    }
+
+    unsafe extern "system" fn wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_CREATE => {
+                let status = control(
+                    hwnd,
+                    "STATIC",
+                    "開機自動啟動狀態查詢中…",
+                    0, // SS_LEFT
+                    0,
+                    (20, 16, 540, 64),
+                );
+                let mut buttons = Vec::new();
+                let labels: [(usize, &str); 5] = [
+                    (BTN_INSTALL, "安裝開機自動啟動"),
+                    (BTN_UNINSTALL, "移除自動啟動"),
+                    (BTN_VERIFY, "測試排程"),
+                    (BTN_RESELECT, "重新選擇備份檔與資料夾"),
+                    (BTN_OPEN_LOG, "開啟 log 資料夾"),
+                ];
+                for (index, (id, label)) in labels.iter().enumerate() {
+                    let y = 92 + (index as i32) * 44;
+                    buttons.push(control(
+                        hwnd,
+                        "BUTTON",
+                        label,
+                        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                        *id,
+                        (20, y, 300, 36),
+                    ));
+                }
+                buttons.push(control(
+                    hwnd,
+                    "BUTTON",
+                    "關閉",
+                    BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                    BTN_CLOSE,
+                    (440, 92, 120, 36),
+                ));
+                let result = control(
+                    hwnd,
+                    "EDIT",
+                    "按「安裝開機自動啟動」後，登入 Windows 即自動常駐監控備份。\r\n按「測試排程」可立即驗證排程定義並試跑一次。",
+                    ES_MULTILINE as u32
+                        | ES_READONLY as u32
+                        | WS_VSCROLL
+                        | WS_BORDER
+                        | WS_TABSTOP,
+                    0,
+                    (20, 322, 540, 190),
+                );
+                SETTINGS.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.status = status;
+                        state.result = result;
+                        state.buttons = buttons;
+                    }
+                });
+                refresh_status();
+                0
+            }
+            WM_COMMAND if (wparam >> 16) & 0xffff == 0 => {
+                on_button(wparam & 0xffff, hwnd);
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub(super) fn show(logger: &Logger, dir: &Path, config_path: &Path) {
+        SETTINGS.with(|cell| {
+            *cell.borrow_mut() = Some(SettingsState {
+                logger: logger as *const Logger,
+                dir: dir.to_path_buf(),
+                config_path: config_path.to_path_buf(),
+                status: null_mut(),
+                result: null_mut(),
+                buttons: Vec::new(),
+            });
+        });
+        // SAFETY: standard Win32 window creation and message loop.
+        // The class name and caption strings outlive registration
+        // and creation; the Logger pointer in SETTINGS stays valid
+        // because this function does not return until the window
+        // closes and the message loop ends.
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let class_name = wide("PosBackupWatcherSettings");
+            let caption = wide(&format!(
+                "POS 備份監控設定 {}",
+                release_version()
+            ));
+            let class = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hbrBackground: (5 + 1) as HBRUSH,
+                lpszClassName: class_name.as_ptr(),
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 {
+                // 1410 = class already registered (window opened
+                // twice in one process); that is fine to reuse.
+                let error = windows_sys::Win32::Foundation::GetLastError();
+                if error != 1410 {
+                    logger.log(&format!(
+                        "Settings window could not be registered (error {}).",
+                        error
+                    ));
+                    SETTINGS.with(|cell| *cell.borrow_mut() = None);
+                    return;
+                }
+            }
+            let hwnd = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                class_name.as_ptr(),
+                caption.as_ptr(),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                600,
+                560,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            if hwnd.is_null() {
+                logger.log("Settings window could not be created.");
+                SETTINGS.with(|cell| *cell.borrow_mut() = None);
+                return;
+            }
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            UpdateWindow(hwnd);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if IsDialogMessageW(hwnd, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        SETTINGS.with(|cell| *cell.borrow_mut() = None);
+        logger.log("Settings window closed.");
+    }
+}
+
+#[cfg(windows)]
+fn show_settings_window(logger: &Logger, dir: &Path, config_path: &Path) {
+    settings_window::show(logger, dir, config_path);
+}
+
 fn print_help() {
     println!(
         "pos-backup-watcher {}\n\
          \n\
-         Watch one or more database backup files; when a file changes,\n\
-         zip it (one .fdb per ZIP) to that file's own NAS folder as\n\
+         Watch one or more files (any file type); when a file changes,\n\
+         zip it (one file per ZIP, any file type) to that file's\n\
+         own NAS folder as\n\
          <FileStem>-YYYYMMDD-HHMMSS.zip (source file local mtime),\n\
          keeping only the latest {} versions per file. Syncs of the\n         same file are throttled to at most one per 15 minutes\n         (MinSyncIntervalMinutes in the config; 0 = immediate),\n         with changes inside the window coalesced into a trailing\n         sync at the scheduled time.\n\
          \n\
@@ -1196,14 +2487,34 @@ fn print_help() {
          is saved to\n\
          {} next to the executable.\n\
          \n\
+         Resident from boot: --install-autostart registers a Windows\n\
+         Task Scheduler task that starts this program with --background\n\
+         at Windows logon (not a Windows Service: SMB access needs the\n\
+         signed-in user's credentials). First-run configuration also\n\
+         offers to install it. Watch mode is single-instance.\n\
+         \n\
          Usage:\n\
-         \x20 pos-backup-watcher [--once] [--configure]\n\
+         \x20 pos-backup-watcher [--once] [--configure] [--background]\n\
+         \x20 pos-backup-watcher --install-autostart\n\
+         \x20 pos-backup-watcher --uninstall-autostart\n\
+         \x20 pos-backup-watcher --autostart-status\n\
+         \x20 pos-backup-watcher --verify-autostart\n\
+         \x20 pos-backup-watcher --settings\n\
          \x20 pos-backup-watcher --help\n\
          \x20 pos-backup-watcher --version\n\
          \n\
          Options:\n\
          \x20 --once       Sync every file once and exit (0 only if all succeed)\n\
          \x20 --configure  Re-open the selection dialogs\n\
+         \x20 --background Hide the console window (used by the logon task);\n\
+         \x20              logging to the log file continues\n\
+         \x20 --install-autostart    Create/replace the logon task and exit\n\
+         \x20 --uninstall-autostart  Delete the logon task and exit\n\
+         \x20 --autostart-status     Report whether the logon task exists\n\
+         \x20 --verify-autostart     Verify the logon task definition and\n\
+         \x20                        test-run it on demand (PASS/FAIL per item)\n\
+         \x20 --settings             Open the settings window (autostart\n\
+         \x20                        install/remove/test buttons)\n\
          \x20 --help       Show this help\n\
          \x20 --version    Show version",
         release_version(),
@@ -1213,27 +2524,24 @@ fn print_help() {
 }
 
 fn main() {
-    let mut once = false;
-    let mut configure = false;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "--once" => once = true,
-            "--configure" => configure = true,
-            "--help" | "-h" => {
-                print_help();
-                return;
-            }
-            "--version" | "-V" => {
-                println!("pos-backup-watcher {}", release_version());
-                return;
-            }
-            other => {
-                eprintln!("Unknown argument: {}\n", other);
-                print_help();
-                std::process::exit(2);
-            }
+    let cli = match parse_args(std::env::args().skip(1)) {
+        Ok(cli) => cli,
+        Err(unknown) => {
+            eprintln!("Unknown argument: {}\n", unknown);
+            print_help();
+            std::process::exit(2);
         }
+    };
+    if cli.help {
+        print_help();
+        return;
     }
+    if cli.version {
+        println!("pos-backup-watcher {}", release_version());
+        return;
+    }
+    let once = cli.once;
+    let configure = cli.configure;
 
     let dir = exe_dir();
     let config_path = dir.join(CONFIG_FILE_NAME);
@@ -1258,6 +2566,22 @@ fn main() {
     for error in &config_errors {
         logger.log(&format!("Config error: {}", error));
     }
+    if let Some(action) = cli.autostart {
+        let ok = match action {
+            AutostartAction::Install => install_autostart(&logger),
+            AutostartAction::Uninstall => uninstall_autostart(&logger),
+            AutostartAction::Status => autostart_status(&logger),
+        };
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if cli.verify_autostart {
+        let (ok, _lines) = verify_autostart_report(&logger, &dir);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    if cli.settings {
+        show_settings_window(&logger, &dir, &config_path);
+        return;
+    }
     let saved = saved.filter(|c| !c.pairs.is_empty());
     let need_select = configure || saved.is_none();
 
@@ -1265,15 +2589,64 @@ fn main() {
         logger.log("Opening selection dialogs (backup file(s), then one NAS folder per file)...");
         match select_paths(saved.as_ref()) {
             Some(selected) => {
-                if let Err(e) = fs::write(&config_path, format_config(&selected)) {
-                    logger.log(&format!("Failed to save config {}: {}", config_path.display(), e));
-                } else {
-                    for pair in &selected.pairs {
-                        logger.log(&format!(
-                            "Saved config: {} -> {}",
-                            pair.source_file.display(),
-                            pair.nas_folder.display()
-                        ));
+                let config_saved =
+                    match fs::write(&config_path, format_config(&selected)) {
+                        Ok(()) => {
+                            for pair in &selected.pairs {
+                                logger.log(&format!(
+                                    "Saved config: {} -> {}",
+                                    pair.source_file.display(),
+                                    pair.nas_folder.display()
+                                ));
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            logger.log(&format!(
+                                "Failed to save config {}: {}",
+                                config_path.display(),
+                                e
+                            ));
+                            false
+                        }
+                    };
+                // Offer resident-from-logon right after first-run
+                // (or --configure) configuration is saved. Skipped
+                // for --once, non-terminal stdin (scripts, tests,
+                // Task Scheduler), and autostart management flags
+                // (handled and exited above). Windows only: the
+                // logon task is a Task Scheduler feature.
+                // Windows interactive: open the settings window so
+                // the user clicks install themselves; never install
+                // silently. The console prompt below is only the
+                // non-Windows fallback.
+                #[cfg(windows)]
+                if config_saved && !once && io::IsTerminal::is_terminal(&io::stdin()) {
+                    logger.log(
+                        "Opening settings window: click \u{5b89}\u{88dd}\u{958b}\u{6a5f}\u{81ea}\u{52d5}\u{555f}\u{52d5} to run resident from Windows logon, or close the window to skip.",
+                    );
+                    show_settings_window(&logger, &dir, &config_path);
+                }
+                #[cfg(not(windows))]
+                if config_saved && !once && io::IsTerminal::is_terminal(&io::stdin()) {
+                    print!("Install autostart at Windows logon? [Y/n] ");
+                    let _ = io::stdout().flush();
+                    let mut answer = String::new();
+                    match io::stdin().read_line(&mut answer) {
+                        Ok(_) if parse_prompt_answer(&answer) => {
+                            install_autostart(&logger);
+                        }
+                        Ok(_) => {
+                            logger.log(
+                                "Autostart not installed (declined at prompt). Install later with --install-autostart.",
+                            );
+                        }
+                        Err(e) => {
+                            logger.log(&format!(
+                                "Autostart prompt could not be read ({}); not installed. Install later with --install-autostart.",
+                                e
+                            ));
+                        }
                     }
                 }
                 selected
@@ -1353,6 +2726,40 @@ fn main() {
             }
         }
         std::process::exit(if all_ok { 0 } else { 1 });
+    }
+
+    // Single-instance protection for watch mode: the logon task
+    // (IgnoreNew) plus this mutex/lock guarantee one resident
+    // watcher, so two instances never sync or clean up against
+    // each other. --once, --configure, and the autostart
+    // management flags (exited above) bypass the check. The guard
+    // is held until main returns.
+    let _single_instance_guard = if configure {
+        None
+    } else {
+        match acquire_single_instance(&dir) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                logger.log(
+                    "Another pos-backup-watcher instance is already running; exiting without syncing.",
+                );
+                return;
+            }
+            Err(e) => {
+                logger.log(&format!(
+                    "Single-instance check failed ({}); continuing without it.",
+                    e
+                ));
+                None
+            }
+        }
+    };
+
+    if cli.background {
+        logger.log(
+            "Background mode (--background): hiding the console window; logging continues to the log file. Stop via Task Scheduler (End task) or Task Manager.",
+        );
+        hide_console_window();
     }
 
     for pair in &config.pairs {
@@ -2108,7 +3515,341 @@ mod tests {
     }
 
     #[test]
+    fn autostart_task_xml_logon_limited_restart() {
+        let xml = autostart_task_xml(
+            Path::new(r"C:\Program Files\POS Watcher\pos-backup-watcher.exe"),
+            Path::new(r"C:\Program Files\POS Watcher"),
+            Some(r"PC01\trevor"),
+        );
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains(r"<UserId>PC01\trevor</UserId>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>"));
+        assert!(xml.contains(
+            "<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>"
+        ));
+        // Exe path with spaces is element text, no shell quoting.
+        assert!(xml.contains(
+            r"<Command>C:\Program Files\POS Watcher\pos-backup-watcher.exe</Command>"
+        ));
+        assert!(xml.contains("<Arguments>--background</Arguments>"));
+        assert!(xml.contains(
+            r"<WorkingDirectory>C:\Program Files\POS Watcher</WorkingDirectory>"
+        ));
+        // No user id: element omitted, task still well-formed.
+        let xml = autostart_task_xml(
+            Path::new(r"D:\watcher\pos-backup-watcher.exe"),
+            Path::new(r"D:\watcher"),
+            None,
+        );
+        assert!(!xml.contains("<UserId>"));
+    }
+
+    #[test]
+    fn autostart_task_xml_escapes_special_chars() {
+        let xml = autostart_task_xml(
+            Path::new(r"C:\A & B\<Watcher>\pos-backup-watcher.exe"),
+            Path::new(r"C:\A & B\<Watcher>"),
+            Some("user&<name>"),
+        );
+        assert!(xml.contains(r"C:\A &amp; B\&lt;Watcher&gt;\pos-backup-watcher.exe"));
+        assert!(xml.contains("<UserId>user&amp;&lt;name&gt;</UserId>"));
+        assert!(!xml.contains(r"C:\A & B"));
+        assert_eq!(xml_escape("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+    }
+
+    #[test]
+    fn autostart_xml_utf16le_bom_encoding() {
+        let bytes = encode_utf16le_bom("Aé");
+        assert_eq!(bytes, vec![0xFF, 0xFE, 0x41, 0x00, 0xE9, 0x00]);
+    }
+
+    #[test]
+    fn schtasks_argument_lists() {
+        assert_eq!(
+            schtasks_install_args(Path::new(r"C:\Temp Dir\task.xml")),
+            vec![
+                "/Create",
+                "/TN",
+                "POS Backup Watcher",
+                "/XML",
+                r"C:\Temp Dir\task.xml",
+                "/F"
+            ]
+        );
+        assert_eq!(
+            schtasks_uninstall_args(),
+            vec!["/Delete", "/TN", "POS Backup Watcher", "/F"]
+        );
+        assert_eq!(
+            schtasks_status_args(),
+            vec!["/Query", "/TN", "POS Backup Watcher", "/XML"]
+        );
+    }
+
+    #[test]
+    fn extract_task_command_from_query_xml() {
+        let xml = "<Task><Actions><Exec><Command>C:\\A &amp; B\\pos-backup-watcher.exe</Command><Arguments>--background</Arguments></Exec></Actions></Task>";
+        assert_eq!(
+            extract_task_command(xml).as_deref(),
+            Some(r"C:\A & B\pos-backup-watcher.exe")
+        );
+        assert_eq!(extract_task_command("<Task></Task>"), None);
+        assert_eq!(extract_task_command("<Command>  </Command>"), None);
+    }
+
+    #[test]
+    fn autostart_prompt_answer_parsing() {
+        for yes in ["", " ", "y", "Y", "yes", "YES", " Yes \n"] {
+            assert!(parse_prompt_answer(yes), "expected yes for {:?}", yes);
+        }
+        for no in ["n", "N", "no", "NO", "later", "yy"] {
+            assert!(!parse_prompt_answer(no), "expected no for {:?}", no);
+        }
+    }
+
+    #[test]
+    fn cli_flag_parsing() {
+        let cli = parse_args(
+            ["--background".to_string()].into_iter(),
+        )
+        .unwrap();
+        assert!(cli.background && !cli.once && cli.autostart.is_none());
+
+        let cli = parse_args(["--install-autostart".to_string()].into_iter()).unwrap();
+        assert_eq!(cli.autostart, Some(AutostartAction::Install));
+        let cli = parse_args(["--uninstall-autostart".to_string()].into_iter()).unwrap();
+        assert_eq!(cli.autostart, Some(AutostartAction::Uninstall));
+        let cli = parse_args(["--autostart-status".to_string()].into_iter()).unwrap();
+        assert_eq!(cli.autostart, Some(AutostartAction::Status));
+
+        let cli = parse_args(
+            ["--once".to_string(), "--configure".to_string()].into_iter(),
+        )
+        .unwrap();
+        assert!(cli.once && cli.configure);
+
+        assert_eq!(
+            parse_args(["--bogus".to_string()].into_iter()),
+            Err("--bogus".to_string())
+        );
+    }
+
+    #[test]
+    fn single_instance_second_acquire_is_refused() {
+        // Unique mutex name / temp dir so the test never collides
+        // with a real resident watcher.
+        let dir = std::env::temp_dir().join(format!(
+            "pos-backup-watcher-single-instance-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let name = format!(
+            r"Local\pos-backup-watcher-test-{}",
+            std::process::id()
+        );
+        let first = acquire_single_instance_named(&dir, &name)
+            .unwrap()
+            .expect("first acquire succeeds");
+        let second = acquire_single_instance_named(&dir, &name).unwrap();
+        assert!(second.is_none(), "second instance must be refused");
+        drop(first);
+        let third = acquire_single_instance_named(&dir, &name)
+            .unwrap()
+            .expect("acquire after release succeeds");
+        drop(third);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_task_definition_pass_and_fail() {
+        let exe = Path::new(r"C:\Program Files\POS Watcher\pos-backup-watcher.exe");
+        let dir = Path::new(r"C:\Program Files\POS Watcher");
+        let xml = autostart_task_xml(exe, dir, Some(r"PC01\trevor"));
+        let items = verify_task_definition(&xml, exe, dir);
+        assert_eq!(items.len(), 5);
+        assert!(items.iter().all(|item| item.pass), "{:?}", items);
+
+        // Wrong exe path, no logon trigger, wrong arguments.
+        let bad = "<Task><Triggers><TimeTrigger /></Triggers><Actions><Exec><Command>D:\\old\\pos-backup-watcher.exe</Command><Arguments>--once</Arguments><WorkingDirectory>D:\\old</WorkingDirectory></Exec></Actions></Task>";
+        let items = verify_task_definition(bad, exe, dir);
+        assert!(items[0].pass, "task exists");
+        assert!(!items[1].pass, "trigger must fail");
+        assert!(!items[2].pass, "command must fail");
+        assert!(!items[3].pass, "arguments must fail");
+        assert!(!items[4].pass, "working directory must fail");
+
+        let items = verify_task_definition("", exe, dir);
+        assert!(items.iter().all(|item| !item.pass));
+    }
+
+    #[test]
+    fn verify_paths_equal_and_startup_count() {
+        assert!(paths_equal(
+            r"C:\Program Files\Watcher\pos-backup-watcher.exe",
+            r"c:/program files/watcher/pos-backup-watcher.exe"
+        ));
+        assert!(paths_equal(r"D:\Watcher\\", r"d:\watcher"));
+        assert!(!paths_equal(r"D:\Watcher\a.exe", r"D:\Watcher\b.exe"));
+        let log = "[2026-12-12 16:00:00] pos-backup-watcher 0.2 starting; config file: x\n\
+                   [2026-12-12 16:00:01] Watching: a -> b\n\
+                   [2026-12-12 17:00:00] pos-backup-watcher 0.2 starting; config file: x\n";
+        assert_eq!(count_startup_lines(log), 2);
+        assert_eq!(count_startup_lines(""), 0);
+    }
+
+    #[test]
+    fn schtasks_run_end_args_and_verify_flags() {
+        assert_eq!(
+            schtasks_run_args(),
+            vec!["/Run", "/TN", "POS Backup Watcher"]
+        );
+        assert_eq!(
+            schtasks_end_args(),
+            vec!["/End", "/TN", "POS Backup Watcher"]
+        );
+        let cli = parse_args(["--verify-autostart".to_string()].into_iter()).unwrap();
+        assert!(cli.verify_autostart);
+        let cli = parse_args(["--settings".to_string()].into_iter()).unwrap();
+        assert!(cli.settings);
+    }
+
+    #[test]
+    fn prefix_derivation_general_files() {
+        assert_eq!(file_stem_str(Path::new(r"D:\A\BackupA.fdb")), "BackupA");
+        assert_eq!(
+            file_stem_str(Path::new(r"D:\A\report.2026.12.xlsx")),
+            "report.2026.12"
+        );
+        assert_eq!(file_stem_str(Path::new(r"D:\A\README")), "README");
+        assert_eq!(file_stem_str(Path::new(r"D:\A\.gitignore")), ".gitignore");
+        assert_eq!(file_stem_str(Path::new(r"D:\A\.config.json")), ".config");
+        assert_eq!(
+            file_stem_str(Path::new(r"D:\A\my report final.docx")),
+            "my report final"
+        );
+        assert_eq!(
+            file_stem_str(Path::new("/home/user/備份 檔案.txt")),
+            "備份 檔案"
+        );
+        // Duplicate stems across types still disambiguate.
+        let sources = vec![
+            PathBuf::from(r"D:\A\report.xlsx"),
+            PathBuf::from(r"E:\B\report.txt"),
+            PathBuf::from(r"F:\C\report"),
+        ];
+        assert_eq!(assign_prefixes(&sources), vec!["report", "report-2", "report-3"]);
+    }
+
+    #[test]
+    fn compression_decision_per_extension() {
+        for stored in [
+            "a.zip", "a.ZIP", "a.7z", "a.jpg", "a.PNG", "a.mp4", "a.pdf",
+            "a.docx", "a.xlsx", "a.pptx", "report.2026.12.xlsx",
+        ] {
+            assert_eq!(
+                compression_method_for(Path::new(stored)),
+                zip::CompressionMethod::Stored,
+                "{}",
+                stored
+            );
+        }
+        for deflated in ["a.fdb", "a.txt", "a.csv", "README", ".gitignore", "a.log"] {
+            assert_eq!(
+                compression_method_for(Path::new(deflated)),
+                zip::CompressionMethod::Deflated,
+                "{}",
+                deflated
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_general_files_sync_end_to_end() {
+        // Mixed sources, each to its own folder: naming, inner
+        // filename preservation, stored-vs-deflate, retention.
+        let root = std::env::temp_dir().join(format!(
+            "pos-backup-watcher-mixed-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let logger = Logger::new(root.join(LOG_FILE_NAME), LOG_MAX_BYTES);
+        let cases: [(&str, zip::CompressionMethod); 4] = [
+            ("BackupA.fdb", zip::CompressionMethod::Deflated),
+            ("notes.txt", zip::CompressionMethod::Deflated),
+            ("report.2026.12.xlsx", zip::CompressionMethod::Stored),
+            ("README", zip::CompressionMethod::Deflated),
+        ];
+        for (index, (name, method)) in cases.iter().enumerate() {
+            let source = src_dir.join(name);
+            fs::write(&source, format!("content of {} ", name).repeat(200)).unwrap();
+            let dest = root.join(format!("dest{}", index));
+            fs::create_dir_all(&dest).unwrap();
+            // Seed 12 old versions for the first pair only.
+            if index == 0 {
+                for day in 1..=12 {
+                    fs::write(
+                        dest.join(format!("BackupA-202611{:02}-120000.zip", day)),
+                        b"old",
+                    )
+                    .unwrap();
+                }
+            }
+            let prefix = file_stem_str(&source);
+            assert!(
+                sync_one_file(&logger, &source, &prefix, &dest, true, 0, false),
+                "sync {}",
+                name
+            );
+            let zips: Vec<PathBuf> = fs::read_dir(&dest)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .map(|n| is_backup_zip_name(&prefix, &n.to_string_lossy()))
+                        .unwrap_or(false)
+                })
+                .collect();
+            if index == 0 {
+                assert_eq!(zips.len(), 10, "retention keeps latest 10");
+            } else {
+                assert_eq!(zips.len(), 1, "one zip for {}", name);
+            }
+            // The newest zip: inner name preserved, method as decided.
+            let newest = zips
+                .iter()
+                .max_by(|a, b| a.file_name().cmp(&b.file_name()))
+                .unwrap();
+            let file = File::open(newest).unwrap();
+            let mut archive = zip::ZipArchive::new(file).unwrap();
+            assert_eq!(archive.len(), 1);
+            let entry = archive.by_index(0).unwrap();
+            assert_eq!(entry.name(), *name);
+            assert_eq!(entry.compression(), *method, "method for {}", name);
+        }
+        // Folder source: clear skip, no crash, returns false.
+        let folder_dest = root.join("dest-folder");
+        fs::create_dir_all(&folder_dest).unwrap();
+        assert!(!sync_one_file(
+            &logger,
+            &src_dir,
+            "src",
+            &folder_dest,
+            true,
+            0,
+            false
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn release_version_is_short() {
-        assert_eq!(release_version(), "0.1");
+        assert_eq!(release_version(), "0.2");
     }
 }

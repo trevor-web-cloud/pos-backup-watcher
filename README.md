@@ -1,8 +1,10 @@
-# POS Backup Watcher 0.1 (Rust)
+# POS Backup Watcher 0.2 (Rust)
 
-A single-executable watcher for **two or more** POS2000 database
-**backup files**, each with **its own destination folder**. When a
-backup file changes, it zips that file (exactly one `.fdb` per ZIP)
+A single-executable resident watcher for **two or more files of
+any type** — POS2000 database backups (`.fdb`), documents,
+spreadsheets, images, archives, extensionless files — each with
+**its own destination folder**. When a file changes, it zips that
+file (exactly one file per ZIP, original filename preserved inside)
 and syncs it to that file's NAS folder as
 `<FileStem>-YYYYMMDD-HHMMSS.zip` (e.g. `BackupA-20261212-161530.zip`;
 the date/time is that source file's local modification time),
@@ -12,8 +14,12 @@ wait-stable check, ZIP, destination, and retention. One file
 failing never blocks the others. If two source files share the
 same stem (same name in different folders), their ZIP prefixes are
 disambiguated in config order (`Backup`, `Backup-2`, ...) with a
-logged warning, so their ZIPs and retention never collide. This is the Rust version of the earlier PowerShell
-script (`Watch-POS2000-Backup-To-NAS-r4.ps1`) and behaves the same.
+logged warning, so their ZIPs and retention never collide.
+Version 0.2 is the integrated latest version: general-file backup,
+logon autostart with a settings window, schedule verification,
+single-instance protection, and background mode, on top of the
+0.1 sync engine (multi-file SMB sync, 15-minute throttle, adaptive
+idle, log rotation, network optimisation).
 
 > **Warning: monitor a backup file, not the live running database
 > file.** Copying a Firebird database while it is running can
@@ -24,14 +30,20 @@ script (`Watch-POS2000-Backup-To-NAS-r4.ps1`) and behaves the same.
 ## Usage
 
 ```
-pos-backup-watcher [--once] [--configure]
+pos-backup-watcher [--once] [--configure] [--background]
+pos-backup-watcher --settings
+pos-backup-watcher --install-autostart
+pos-backup-watcher --uninstall-autostart
+pos-backup-watcher --autostart-status
+pos-backup-watcher --verify-autostart
 pos-backup-watcher --help
 pos-backup-watcher --version
 ```
 
 - **First run:** a native Windows multi-select dialog asks for the
-  database backup file(s) (`.fdb`, Ctrl/Shift click for two or
-  more; a single file is fine), then **one folder dialog per
+  backup file(s) (**any file type** — the picker defaults to All
+  Files, with a Firebird `.fdb` filter as a convenience; Ctrl/Shift
+  click for two or more, a single file is fine), then **one folder dialog per
   selected file** asks for that file's NAS destination folder
   (the dialog title names the file, e.g. "Select the NAS folder
   for BackupA.fdb"). The pairs are saved to
@@ -46,17 +58,100 @@ pos-backup-watcher --version
   code 0 only if every pair succeeded).
 - With no arguments it syncs every pair once at startup, then
   polls all files every 5 seconds and re-syncs only the file that
-  changed. Stop it with Ctrl+C. To run it at logon, add it to
-  Windows Task Scheduler.
+  changed. Stop it with Ctrl+C. Watch mode is **single-instance**:
+  a second copy logs that an instance is already running and exits
+  without syncing (`--once`, `--configure`, and the autostart
+  management flags bypass the check).
+- **Folder backup is not supported** in this version: one regular
+  file per pair. A folder configured manually is logged as an
+  error and that pair is skipped; other pairs still run.
+
+## Architecture: resident from logon (autostart)
+
+The watcher is designed to run resident from the moment you sign
+in to Windows, built into the software rather than set up by hand:
+
+- **Settings window (`--settings`)** with buttons (zh-TW labels):
+  **安裝開機自動啟動** (install autostart), **移除自動啟動**
+  (remove autostart), **測試排程** (test the schedule, PASS/FAIL
+  per item), **重新選擇備份檔與資料夾** (re-pick files/folders),
+  **開啟 log 資料夾** (open the log folder), and 關閉 (close). The
+  window shows the current autostart status (installed or not,
+  task name, exe path), refreshed after every action, and never
+  starts watch mode itself. After first-run configuration is
+  saved, this window opens so you click install yourself —
+  autostart is never installed silently.
+- **Console equivalents** for scripting: `--install-autostart`,
+  `--uninstall-autostart` (idempotent; never touches config, log,
+  or backups), `--autostart-status`, and `--verify-autostart`.
+- **Mechanism:** a Windows **Task Scheduler task** named
+  `POS Backup Watcher`, triggered **at user logon**, running this
+  exe with `--background` (console window hidden, log file
+  unchanged), limited run level (no admin), restart on failure
+  (every 1 minute, up to 3 times), ignore new instances, no
+  execution time limit, start only if a network is available.
+  The task definition contains only the exe path and
+  `--background`; no credentials are stored anywhere.
+- **Why a logon task, not a Windows Service:** SMB destination
+  access relies on the signed-in user's saved Windows credentials
+  and mapped drives, and first-run configuration needs interactive
+  dialogs. A SYSTEM service runs in session 0 with neither, so it
+  could not reach the NAS shares. Sign-in is therefore the
+  correct "boot" point for this SMB design; the watcher does not
+  run before logon.
+- **Verify the schedule (`--verify-autostart` or the 測試排程
+  button):** queries the task and checks, PASS/FAIL per item, that
+  the task exists, the trigger is logon, the action executable is
+  this exe, the arguments contain `--background`, and the working
+  directory is the exe folder. Then, only if no watcher instance
+  is currently resident, it runs the task on demand
+  (`schtasks /Run`), confirms a new startup line appears in
+  `pos-backup-watcher.log`, ends the task (`schtasks /End`), and
+  confirms the test instance stopped. If an instance is already
+  resident it is **not** killed: the definition is verified and
+  the test run is reported as skipped with that reason. Overall
+  PASS requires the definition checks plus a passed or
+  legitimately skipped test run.
+- **Stop / check a background instance:** end the task in Task
+  Scheduler or end the process in Task Manager; check it is alive
+  via the log timestamps in `pos-backup-watcher.log` and
+  `--autostart-status`.
+
+## General files, naming, and compression choice
+
+Any regular file can be monitored: documents, spreadsheets,
+images, archives, extensionless files, multi-dot names
+(`report.2026.12.xlsx`), names with spaces or Unicode. The outer
+ZIP name is `<prefix>-YYYYMMDD-HHMMSS.zip` from the source file's
+modification time, where the prefix is the file stem (name minus
+its final extension; an extensionless or dotfile name is its own
+stem). Duplicate prefixes are disambiguated (`-2`, `-3`) and
+keep-latest-10 retention applies per prefix in that file's own
+folder, for any file type. The inner ZIP entry keeps the original
+filename exactly.
+
+Compression is chosen per file: already-compressed formats
+(`zip`, `7z`, `rar`, `gz`, `bz2`, `xz`, `zst`, `jpg`, `jpeg`,
+`png`, `gif`, `webp`, `mp4`, `mkv`, `mov`, `avi`, `mp3`, `flac`,
+`ogg`, `pdf`, `docx`, `xlsx`, `pptx`, `epub`) are **Stored**
+without Deflate to save CPU; everything else, including `.fdb`,
+is **Deflated** as before.
+
+> **POS2000 note:** a `.fdb` source stays Deflated, so POS2000 FDB
+> Stats can read the outer ZIP directly. Backing up an
+> already-zipped POS backup (`.zip` source) produces a
+> zip-inside-zip that the exporter **cannot** read directly —
+> for POS2000 use, monitor the `.fdb` file itself.
 
 ## How a sync works
 
 1. Wait until the backup file is stable: size and modification
    time unchanged for 15 seconds (giving up after 600 seconds),
    so a half-written backup is never grabbed.
-2. Stream the file into a ZIP (Deflate) containing only the
-   original `.fdb` at the root, so POS2000 FDB Stats can read the
-   ZIP directly. The whole backup (it can be ~424 MB) is never
+2. Stream the file into a ZIP containing only the original file
+   at the root under its exact name (Deflate, or Stored for
+   already-compressed formats — see above), so a `.fdb` ZIP stays
+   directly readable by POS2000 FDB Stats. The whole backup (it can be ~424 MB) is never
    loaded into memory; the SHA-256 is streamed too.
 3. Write the ZIP to that file's NAS folder under a temporary name
    first, then rename it to `<FileStem>-YYYYMMDD-HHMMSS.zip`, so
@@ -294,8 +389,14 @@ The Windows executable is built with MSVC on GitHub Actions
 (`windows-latest`, target `x86_64-pc-windows-msvc`) with the CRT
 statically linked (`-C target-feature=+crt-static`), so it is a
 true single file with no Visual C++ runtime dependency. It is a
-console program: the console window shows the log output and the
-selection dialogs pop up from it.
+console program: the console window shows the log output, the
+selection dialogs and the `--settings` window pop up from it, and
+`--background` hides the console for resident logon operation.
+The CI workflow also smoke-tests the schedule on the Windows
+runner (install, status, verify with on-demand run and log-line
+check, uninstall, status), proving the task definition and
+on-demand run; an actual sign-in trigger still needs one real
+logon test on the target PC.
 
 ## License
 
