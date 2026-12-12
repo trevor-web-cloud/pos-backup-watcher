@@ -1,0 +1,5 @@
+/target/
+*.fdb
+*.zip
+*.log
+pos-backup-watcher.config.txt

@@ -1,0 +1,30 @@
+name: Build Windows MSVC exe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Test
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Build release
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Check version output
+        shell: pwsh
+        run: |
+          $out = & .\target\x86_64-pc-windows-msvc\release\pos-backup-watcher.exe --version
+          Write-Host $out
+          if ($out -notmatch "0\.1") { throw "Unexpected --version output: $out" }
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: pos-backup-watcher-msvc
+          path: target/x86_64-pc-windows-msvc/release/pos-backup-watcher.exe
