@@ -71,6 +71,66 @@ pos-backup-watcher --version
    source file or an unreachable NAS is logged, not fatal: the
    watcher keeps running and retries on the next change.
 
+## Timing: change-triggered, throttled, adaptive
+
+Each file is independent and in one of two states:
+
+| State | Check interval | Sync rule |
+|---|---|---|
+| **Active** (initial, and after any change) | Poll every 5 seconds | At most one sync per 15 minutes per file, with coalescing (below) |
+| **Idle** (no change for 60 minutes) | Check every **5 minutes** | Nothing to sync while unchanged; a detected change wakes the file to Active and syncs immediately after the stability wait, bypassing the throttle |
+
+How the balance works in Active:
+
+- A detected change first waits for **stability**: size and mtime
+  unchanged for 15 seconds, so a half-written backup is never
+  synced.
+- Then the **15-minute minimum sync interval** applies, measured
+  from that file's last *successful* sync. If 15 minutes have
+  passed, it syncs immediately. If the change arrives inside the
+  window, it is **coalesced**: marked pending and scheduled for
+  exactly last-sync + 15 minutes; further changes join the same
+  pending sync, which syncs the latest stable version when it
+  fires (stability is re-checked at fire time). A pending change
+  always eventually syncs, even with no further changes
+  (**trailing sync**). So a change waits at most ~15 minutes
+  (bounded delay), and load is at most 4 syncs/hour/file
+  (bounded load). With keep-latest-10, 10 versions therefore
+  cover at least 2.5 hours, longer when changes are less frequent.
+- A **failed** sync does not start a new throttle window. It is
+  logged, stays pending, and retries after 60 seconds (or after
+  the configured interval if that is shorter), so a failing SMB
+  share is not hammered every 5 seconds. Retention cleanup runs
+  only after a successful sync.
+- Startup sync and `--once` bypass throttle and idle. On Ctrl+C,
+  any pending unsynced change is logged as a warning naming the
+  file; it is not synced on exit.
+
+Idle trade-off, stated plainly: in Idle the worst-case
+change-detection delay equals the idle check interval. The
+default is **5 minutes** (`IdleCheckIntervalMinutes=5`), not 60:
+polling file metadata is cheap, 5 minutes caps detection delay
+well within the 15-minute sync throttle, and it still cuts
+polling 60x versus Active (12 checks/hour vs 720/hour). Setting
+`IdleCheckIntervalMinutes=60` is allowed if you prefer it, at the
+cost of up to 1 hour detection delay in Idle.
+
+Timing config keys (global, outside the per-pair sections, all
+optional):
+
+```
+MinSyncIntervalMinutes=15
+IdleAfterMinutes=60
+IdleCheckIntervalMinutes=5
+```
+
+`MinSyncIntervalMinutes=0` means no throttle (sync on every
+stable change). `IdleAfterMinutes=0` means never enter Idle.
+Second-based overrides (`MinSyncIntervalSeconds`,
+`IdleAfterSeconds`, `IdleCheckIntervalSeconds`) are accepted as
+advanced/test keys and win over the minute keys. Invalid values
+fall back to the defaults with a logged warning.
+
 ## SMB / NAS share
 
 Each destination folder is an SMB share (different pairs may use
@@ -130,6 +190,95 @@ as a config error and is not synced; the other pairs still run.
 
 On non-Windows systems there are no selection dialogs; create
 this file manually if it is missing.
+
+## Network optimisation (SMB)
+
+- **Compress locally, transfer once.** The ZIP is built in local
+  staging first (Deflate at the default/balanced level — the
+  exporter reads Stored/Deflate, so the format never changes),
+  then copied to the NAS temp name in **one** network transfer
+  and renamed inside the SMB share. The program never zips
+  directly onto the NAS: many small compressed writes over SMB
+  are slow and leave partial files. Trade-off: local CPU time for
+  compression in exchange for far fewer network bytes and one
+  sequential transfer.
+- **1 MiB streaming buffers everywhere** (ZIP writing, SHA-256,
+  NAS copy); the backup and ZIP are never loaded into memory.
+  The ZIP SHA-256 is computed from one streaming read of the
+  staged *local* ZIP. After the NAS copy, verification is by
+  destination file size matching the local ZIP size — the ZIP is
+  **not** re-read from the NAS, which would double read traffic.
+  Set `VerifyNasHash=true` only if you want that full re-read
+  hash check despite the extra traffic (default `false`).
+- **Skip redundant transfer.** If the final ZIP name already
+  exists in that pair's destination folder with the same size,
+  the network copy is skipped entirely ("already on NAS, skipped
+  transfer" is logged) and the sync counts as successful for
+  throttle/retention. This mainly saves a full re-upload on
+  every program startup. Same name but different size overwrites
+  via temp-then-rename as usual.
+- **Sequential multi-file sync.** Pairs sync one at a time, never
+  in parallel, to avoid SMB contention and unpredictable
+  bandwidth spikes.
+- **Optional bandwidth cap.** `MaxBandwidthMbps` (global,
+  default `0` = unlimited) paces the NAS copy loop to
+  approximately that rate; the cap is logged at startup when
+  active.
+- **Failure handling.** NAS copy + rename retries 3 times with
+  backoff, deleting the partial temp file where possible; old
+  versions are never deleted after a failed sync. There is no
+  resumable/chunked transfer: a failed transfer restarts the
+  copy, which is acceptable at the expected file size and
+  15-minute throttle. Block-level delta sync was deliberately
+  not adopted because the NAS copy must remain a plain ZIP the
+  exporter can read directly.
+
+Environment recommendations (not program guarantees — the
+program cannot control these): wired gigabit Ethernet for the
+backup PC and NAS on the same switch; SMB3 (disable SMB1);
+avoid Wi-Fi for large backups; NAS disk throughput sufficient
+for the backup size; jumbo frames only if every device on the
+path supports them.
+
+## Log file
+
+`pos-backup-watcher.log` in the same folder as the executable is
+the audit trail for sync history. It is append-mode UTF-8, one
+event per line prefixed with a local timestamp
+`[YYYY-MM-DD HH:MM:SS]`, mirrored to the console, and flushed
+after every write so it survives a crash or power loss as far as
+possible. Log-write failures are reported to the console only and
+never crash syncing. No credentials are ever logged (the program
+stores none); SMB paths in the log are expected.
+
+Logged events include: startup (version, each configured
+source -> destination pair, timing settings, config file path);
+configuration dialogs shown/cancelled, config saved/loaded;
+change detected and change coalesced into a pending throttled
+sync with its scheduled time (once per pending period); sync
+start and sync success (source file, destination folder, final
+ZIP filename, source size, ZIP size, SHA-256, elapsed time);
+sync failures with retry attempt numbers and the final failure
+after retries; each old ZIP deleted by retention (filename and
+folder) and any deletion failure; entering Idle (with the idle
+check interval) and waking to Active; shutdown/Ctrl+C, including
+a warning for any pending unsynced change.
+
+**Rotation:** when the log exceeds 10 MB (`LogRotateMB=10`,
+checked at startup and after sync events), it is compressed
+into `pos-backup-watcher-YYYYMMDD-HHMMSS.log.zip` next to the
+executable, containing exactly the rotated log under its original
+name `pos-backup-watcher.log` (plain Deflate, readable by any
+unzip tool). The ZIP is verified (entry name and size) before
+the original log is replaced with a fresh one whose first line
+records the rotation (previous size, ZIP filename, ZIP size);
+if compression or verification fails, the original log is kept
+untouched and the error is reported to the console. The latest
+10 rotated log ZIPs are kept; older ones are deleted after a
+successful rotation (each deletion logged). This retention
+applies only to the program's own `pos-backup-watcher-*.log.zip`
+files. `LogRotateBytes` is an advanced/test override for the
+threshold.
 
 ## Build
 

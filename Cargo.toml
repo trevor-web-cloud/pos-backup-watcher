@@ -7,6 +7,7 @@ description = "Watch a POS2000 database backup file and sync timestamped ZIP cop
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+ctrlc = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sha2 = "0.10"
 zip = { version = "4", default-features = false, features = ["deflate"] }
