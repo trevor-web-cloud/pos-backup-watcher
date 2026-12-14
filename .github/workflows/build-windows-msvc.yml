@@ -22,7 +22,7 @@ jobs:
         run: |
           $out = & .\target\x86_64-pc-windows-msvc\release\pos-backup-watcher.exe --version
           Write-Host $out
-          if ($out -notmatch "0\.2") { throw "Unexpected --version output: $out" }
+          if ($out -notmatch "0\.3") { throw "Unexpected --version output: $out" }
       - name: Autostart schedule smoke test (install, verify on-demand run, uninstall)
         shell: pwsh
         run: |
@@ -63,5 +63,5 @@ jobs:
       - name: Upload exe
         uses: actions/upload-artifact@v4
         with:
-          name: pos-backup-watcher-msvc
+          name: pos-backup-watcher-0.3-msvc-crt-static
           path: target/x86_64-pc-windows-msvc/release/pos-backup-watcher.exe

@@ -309,6 +309,122 @@ fn format_config(config: &Config) -> String {
     out
 }
 
+/// Configuration with default global keys and no pairs; used as
+/// the base when appending with no prior config file.
+fn default_config() -> Config {
+    Config {
+        pairs: Vec::new(),
+        min_sync_interval: Duration::from_secs(15 * 60),
+        idle_after: Duration::from_secs(60 * 60),
+        idle_check_interval: Duration::from_secs(5 * 60),
+        log_rotate_bytes: LOG_MAX_BYTES,
+        max_bandwidth_mbps: 0,
+        verify_nas_hash: false,
+    }
+}
+
+/// Comparison key for duplicate source detection: separators are
+/// unified and trailing separators dropped; on Windows paths are
+/// case-insensitive, so the key is lower-cased there.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn source_path_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let trimmed = text.trim_end_matches('/');
+    let key = if trimmed.is_empty() { text.as_str() } else { trimmed };
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key.to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct AppendOutcome {
+    config: Config,
+    added: Vec<Pair>,
+    skipped_duplicates: Vec<PathBuf>,
+}
+
+/// Append new pairs to the existing configuration (append mode,
+/// 0.3): existing pairs keep their order and every global key is
+/// preserved; a new pair whose source file is already configured
+/// (or repeated within the new selection) is skipped and
+/// reported, never duplicated. With no prior config this behaves
+/// like initial configuration with default global keys. ZIP
+/// prefix disambiguation is computed over old + new pairs by
+/// format_config/assign_prefixes, so a same-stem file added later
+/// gets the next -2/-3 suffix.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn append_pairs(existing: Option<&Config>, new_pairs: Vec<Pair>) -> AppendOutcome {
+    let mut config = existing.cloned().unwrap_or_else(default_config);
+    let mut seen: Vec<String> = config
+        .pairs
+        .iter()
+        .map(|pair| source_path_key(&pair.source_file))
+        .collect();
+    let mut added: Vec<Pair> = Vec::new();
+    let mut skipped_duplicates: Vec<PathBuf> = Vec::new();
+    for pair in new_pairs {
+        let key = source_path_key(&pair.source_file);
+        if seen.contains(&key) {
+            skipped_duplicates.push(pair.source_file);
+            continue;
+        }
+        seen.push(key);
+        config.pairs.push(pair.clone());
+        added.push(pair);
+    }
+    AppendOutcome {
+        config,
+        added,
+        skipped_duplicates,
+    }
+}
+
+/// Write the config via a temp file in the same folder, then
+/// rename over the destination, so a failed write never leaves a
+/// truncated config. Windows rename does not overwrite, so the
+/// old file is first moved aside and restored if the rename of
+/// the new file fails.
+fn save_config_atomic(config_path: &Path, config: &Config) -> io::Result<()> {
+    let file_name = config_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| CONFIG_FILE_NAME.to_string());
+    let temp_path = config_path.with_file_name(format!(
+        "{}.tmp-{}",
+        file_name,
+        std::process::id()
+    ));
+    fs::write(&temp_path, format_config(config))?;
+    if !config_path.exists() {
+        return fs::rename(&temp_path, config_path).inspect_err(|_| {
+            let _ = fs::remove_file(&temp_path);
+        });
+    }
+    let backup_path = config_path.with_file_name(format!(
+        "{}.bak-{}",
+        file_name,
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&backup_path);
+    fs::rename(config_path, &backup_path).inspect_err(|_| {
+        let _ = fs::remove_file(&temp_path);
+    })?;
+    match fs::rename(&temp_path, config_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup_path);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::rename(&backup_path, config_path);
+            let _ = fs::remove_file(&temp_path);
+            Err(e)
+        }
+    }
+}
+
 /// ZIP filename prefix for each source file: the file stem
 /// (BackupA.fdb -> BackupA). Duplicate stems (same name in
 /// different folders) are disambiguated deterministically in
@@ -1131,10 +1247,25 @@ fn sync_one_file_inner(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PickOutcome {
+    pairs: Vec<Pair>,
+    skipped_duplicates: Vec<PathBuf>,
+}
+
+/// Shared selection dialogs. In append mode, source files that
+/// are already configured (or repeated in the selection) are
+/// skipped before the folder dialogs, so the user is never asked
+/// for a destination folder for a duplicate. Cancelling any
+/// dialog returns None and nothing is written by the caller.
 #[cfg(windows)]
-fn select_paths(current: Option<&Config>) -> Option<Config> {
+fn pick_pairs(current: Option<&Config>, append: bool) -> Option<PickOutcome> {
     let mut file_dialog = rfd::FileDialog::new()
-        .set_title("Select backup file(s), any file type - Ctrl/Shift click for multiple")
+        .set_title(if append {
+            "Select additional backup file(s) to add, any file type - Ctrl/Shift click for multiple"
+        } else {
+            "Select backup file(s), any file type - Ctrl/Shift click for multiple"
+        })
         .add_filter("All files (*.*)", &["*"])
         .add_filter("Firebird backup (*.fdb)", &["fdb"]);
     if let Some(dir) = current
@@ -1149,11 +1280,35 @@ fn select_paths(current: Option<&Config>) -> Option<Config> {
         return None;
     }
 
+    let mut skipped_duplicates: Vec<PathBuf> = Vec::new();
+    let mut to_configure: Vec<PathBuf> = Vec::new();
+    if append {
+        let mut seen: Vec<String> = current
+            .map(|c| {
+                c.pairs
+                    .iter()
+                    .map(|pair| source_path_key(&pair.source_file))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for source_file in source_files {
+            let key = source_path_key(&source_file);
+            if seen.contains(&key) {
+                skipped_duplicates.push(source_file);
+            } else {
+                seen.push(key);
+                to_configure.push(source_file);
+            }
+        }
+    } else {
+        to_configure = source_files;
+    }
+
     // One destination-folder dialog per selected file. Cancelling
     // any dialog aborts without writing a partial config.
     let mut pairs: Vec<Pair> = Vec::new();
     let mut last_chosen: Option<PathBuf> = None;
-    for source_file in source_files {
+    for source_file in to_configure {
         let file_name = source_file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1184,28 +1339,76 @@ fn select_paths(current: Option<&Config>) -> Option<Config> {
         });
     }
 
-    Some(Config {
+    Some(PickOutcome {
         pairs,
-        min_sync_interval: current
-            .map(|c| c.min_sync_interval)
-            .unwrap_or_else(|| Duration::from_secs(15 * 60)),
-        idle_after: current
-            .map(|c| c.idle_after)
-            .unwrap_or_else(|| Duration::from_secs(60 * 60)),
-        idle_check_interval: current
-            .map(|c| c.idle_check_interval)
-            .unwrap_or_else(|| Duration::from_secs(5 * 60)),
-        log_rotate_bytes: current
-            .map(|c| c.log_rotate_bytes)
-            .unwrap_or(LOG_MAX_BYTES),
-        max_bandwidth_mbps: current.map(|c| c.max_bandwidth_mbps).unwrap_or(0),
-        verify_nas_hash: current.map(|c| c.verify_nas_hash).unwrap_or(false),
+        skipped_duplicates,
     })
 }
 
 #[cfg(not(windows))]
-fn select_paths(_current: Option<&Config>) -> Option<Config> {
+fn pick_pairs(_current: Option<&Config>, _append: bool) -> Option<PickOutcome> {
     None
+}
+
+/// Full re-selection (--configure / first run): the picked pairs
+/// replace the configured pairs; global keys are preserved.
+fn select_paths(current: Option<&Config>) -> Option<Config> {
+    let picked = pick_pairs(current, false)?;
+    let mut config = current.cloned().unwrap_or_else(default_config);
+    config.pairs = picked.pairs;
+    Some(config)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+enum AppendFlowError {
+    Cancelled,
+    Save(io::Error),
+}
+
+/// Append flow shared by the settings-window button and --add:
+/// load the existing config (if any), run the dialogs, append
+/// the new pairs, and save atomically. Cancelling any dialog, or
+/// selecting only duplicates, leaves the config file untouched.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn append_via_dialogs(
+    logger: &Logger,
+    config_path: &Path,
+) -> Result<AppendOutcome, AppendFlowError> {
+    let current = match fs::read_to_string(config_path) {
+        Ok(text) => {
+            let (config, errors) = parse_config(&text);
+            for error in &errors {
+                logger.log(&format!("Config error: {}", error));
+            }
+            Some(config)
+        }
+        Err(_) => None,
+    };
+    let picked = pick_pairs(current.as_ref(), true).ok_or(AppendFlowError::Cancelled)?;
+    let mut outcome = append_pairs(current.as_ref(), picked.pairs);
+    // Duplicates skipped before the folder dialogs are reported
+    // together with any append_pairs itself skipped.
+    let mut skipped = picked.skipped_duplicates;
+    skipped.extend(outcome.skipped_duplicates);
+    outcome.skipped_duplicates = skipped;
+    if outcome.added.is_empty() {
+        return Ok(outcome);
+    }
+    save_config_atomic(config_path, &outcome.config).map_err(AppendFlowError::Save)?;
+    for pair in &outcome.added {
+        logger.log(&format!(
+            "Appended config pair: {} -> {}",
+            pair.source_file.display(),
+            pair.nas_folder.display()
+        ));
+    }
+    for duplicate in &outcome.skipped_duplicates {
+        logger.log(&format!(
+            "Skipped already-configured source file: {}",
+            duplicate.display()
+        ));
+    }
+    Ok(outcome)
 }
 
 fn exe_dir() -> PathBuf {
@@ -1252,6 +1455,7 @@ enum AutostartAction {
 struct CliArgs {
     once: bool,
     configure: bool,
+    add: bool,
     background: bool,
     autostart: Option<AutostartAction>,
     verify_autostart: bool,
@@ -1268,6 +1472,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<CliArgs, String> {
         match arg.as_str() {
             "--once" => parsed.once = true,
             "--configure" => parsed.configure = true,
+            "--add" => parsed.add = true,
             "--background" => parsed.background = true,
             "--install-autostart" => parsed.autostart = Some(AutostartAction::Install),
             "--uninstall-autostart" => parsed.autostart = Some(AutostartAction::Uninstall),
@@ -2096,6 +2301,7 @@ mod settings_window {
     const BTN_RESELECT: usize = 204;
     const BTN_OPEN_LOG: usize = 205;
     const BTN_CLOSE: usize = 206;
+    const BTN_ADD: usize = 207;
     const WM_SETFONT_MSG: u32 = 0x0030;
 
     struct SettingsState {
@@ -2258,7 +2464,7 @@ mod settings_window {
                     .filter(|config| !config.pairs.is_empty());
                 match select_paths(current.as_ref()) {
                     Some(selected) => {
-                        match fs::write(&config_path, format_config(&selected)) {
+                        match save_config_atomic(&config_path, &selected) {
                             Ok(()) => {
                                 for pair in &selected.pairs {
                                     logger.log(&format!(
@@ -2282,6 +2488,56 @@ mod settings_window {
                         }
                     }
                     None => set_result("已取消重新選擇，設定未更動。"),
+                }
+                refresh_status();
+                set_buttons_enabled(true);
+            }
+            BTN_ADD => {
+                set_buttons_enabled(false);
+                match append_via_dialogs(logger, &config_path) {
+                    Ok(outcome) if outcome.added.is_empty() => {
+                        let mut text = String::from(
+                            "未新增任何一組：所選檔案都已在設定中，設定未更動。",
+                        );
+                        for duplicate in &outcome.skipped_duplicates {
+                            text.push_str(&format!(
+                                "\r\n已略過（已設定）：{}",
+                                duplicate.display()
+                            ));
+                        }
+                        set_result(&text);
+                    }
+                    Ok(outcome) => {
+                        let mut text = format!(
+                            "已新增 {} 組備份檔與資料夾，設定已儲存。若監控程式正在背景常駐，新設定於下次啟動（重新登入或重跑排程）時生效。",
+                            outcome.added.len()
+                        );
+                        for pair in &outcome.added {
+                            text.push_str(&format!(
+                                "\r\n新增：{} -> {}",
+                                pair.source_file.display(),
+                                pair.nas_folder.display()
+                            ));
+                        }
+                        for duplicate in &outcome.skipped_duplicates {
+                            text.push_str(&format!(
+                                "\r\n已略過（已設定）：{}",
+                                duplicate.display()
+                            ));
+                        }
+                        set_result(&text);
+                    }
+                    Err(AppendFlowError::Cancelled) => {
+                        set_result("已取消新增，設定未更動。")
+                    }
+                    Err(AppendFlowError::Save(e)) => {
+                        logger.log(&format!(
+                            "Failed to save config {}: {}",
+                            config_path.display(),
+                            e
+                        ));
+                        set_result("設定儲存失敗，原設定未更動，詳細原因已寫入 log。");
+                    }
                 }
                 refresh_status();
                 set_buttons_enabled(true);
@@ -2324,11 +2580,12 @@ mod settings_window {
                     (20, 16, 540, 64),
                 );
                 let mut buttons = Vec::new();
-                let labels: [(usize, &str); 5] = [
+                let labels: [(usize, &str); 6] = [
                     (BTN_INSTALL, "安裝開機自動啟動"),
                     (BTN_UNINSTALL, "移除自動啟動"),
                     (BTN_VERIFY, "測試排程"),
                     (BTN_RESELECT, "重新選擇備份檔與資料夾"),
+                    (BTN_ADD, "新增一組備份檔與資料夾"),
                     (BTN_OPEN_LOG, "開啟 log 資料夾"),
                 ];
                 for (index, (id, label)) in labels.iter().enumerate() {
@@ -2353,14 +2610,14 @@ mod settings_window {
                 let result = control(
                     hwnd,
                     "EDIT",
-                    "按「安裝開機自動啟動」後，登入 Windows 即自動常駐監控備份。\r\n按「測試排程」可立即驗證排程定義並試跑一次。",
+                    "按「安裝開機自動啟動」後，登入 Windows 即自動常駐監控備份。\r\n按「測試排程」可立即驗證排程定義並試跑一次。\r\n不同資料夾的檔案可用「新增一組備份檔與資料夾」逐組加入，不會覆蓋既有設定。",
                     ES_MULTILINE as u32
                         | ES_READONLY as u32
                         | WS_VSCROLL
                         | WS_BORDER
                         | WS_TABSTOP,
                     0,
-                    (20, 322, 540, 190),
+                    (20, 362, 540, 190),
                 );
                 SETTINGS.with(|cell| {
                     if let Some(state) = cell.borrow_mut().as_mut() {
@@ -2441,7 +2698,7 @@ mod settings_window {
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 600,
-                560,
+                604,
                 null_mut(),
                 null_mut(),
                 instance,
@@ -2494,7 +2751,7 @@ fn print_help() {
          offers to install it. Watch mode is single-instance.\n\
          \n\
          Usage:\n\
-         \x20 pos-backup-watcher [--once] [--configure] [--background]\n\
+         \x20 pos-backup-watcher [--once] [--configure] [--add] [--background]\n\
          \x20 pos-backup-watcher --install-autostart\n\
          \x20 pos-backup-watcher --uninstall-autostart\n\
          \x20 pos-backup-watcher --autostart-status\n\
@@ -2505,7 +2762,10 @@ fn print_help() {
          \n\
          Options:\n\
          \x20 --once       Sync every file once and exit (0 only if all succeed)\n\
-         \x20 --configure  Re-open the selection dialogs\n\
+         \x20 --configure  Re-open the selection dialogs (replaces all pairs)\n\
+         \x20 --add        Append backup file(s) and their NAS folder(s) to\n\
+         \x20              the existing config without replacing it; use\n\
+         \x20              repeatedly for files in different folders\n\
          \x20 --background Hide the console window (used by the logon task);\n\
          \x20              logging to the log file continues\n\
          \x20 --install-autostart    Create/replace the logon task and exit\n\
@@ -2578,6 +2838,54 @@ fn main() {
         let (ok, _lines) = verify_autostart_report(&logger, &dir);
         std::process::exit(if ok { 0 } else { 1 });
     }
+    if cli.add {
+        #[cfg(not(windows))]
+        {
+            eprintln!(
+                "--add selection dialogs are only available on Windows. Edit {} manually to add pairs.",
+                config_path.display()
+            );
+            std::process::exit(1);
+        }
+        #[cfg(windows)]
+        {
+            match append_via_dialogs(&logger, &config_path) {
+                Ok(outcome) => {
+                    for pair in &outcome.added {
+                        println!(
+                            "Added: {} -> {}",
+                            pair.source_file.display(),
+                            pair.nas_folder.display()
+                        );
+                    }
+                    for duplicate in &outcome.skipped_duplicates {
+                        println!(
+                            "Skipped (already configured): {}",
+                            duplicate.display()
+                        );
+                    }
+                    if outcome.added.is_empty() {
+                        println!("Nothing added; config unchanged.");
+                    }
+                    return;
+                }
+                Err(AppendFlowError::Cancelled) => {
+                    logger.log("Append cancelled; config unchanged.");
+                    println!("Append cancelled; config unchanged.");
+                    std::process::exit(1);
+                }
+                Err(AppendFlowError::Save(e)) => {
+                    logger.log(&format!(
+                        "Failed to save config {}: {}",
+                        config_path.display(),
+                        e
+                    ));
+                    eprintln!("Failed to save config: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
     if cli.settings {
         show_settings_window(&logger, &dir, &config_path);
         return;
@@ -2590,7 +2898,7 @@ fn main() {
         match select_paths(saved.as_ref()) {
             Some(selected) => {
                 let config_saved =
-                    match fs::write(&config_path, format_config(&selected)) {
+                    match save_config_atomic(&config_path, &selected) {
                         Ok(()) => {
                             for pair in &selected.pairs {
                                 logger.log(&format!(
@@ -3850,6 +4158,177 @@ mod tests {
 
     #[test]
     fn release_version_is_short() {
-        assert_eq!(release_version(), "0.2");
+        assert_eq!(release_version(), "0.3");
+    }
+
+    fn pair(source: &str, nas: &str) -> Pair {
+        Pair {
+            source_file: PathBuf::from(source),
+            nas_folder: PathBuf::from(nas),
+        }
+    }
+
+    #[test]
+    fn append_preserves_existing_pairs_and_global_keys() {
+        let existing = Config {
+            pairs: vec![pair(r"D:\A\BackupA.fdb", r"\\NAS\Share\A")],
+            min_sync_interval: Duration::from_secs(30 * 60),
+            idle_after: Duration::from_secs(90 * 60),
+            idle_check_interval: Duration::from_secs(10 * 60),
+            log_rotate_bytes: 20 * 1024 * 1024,
+            max_bandwidth_mbps: 50,
+            verify_nas_hash: true,
+        };
+        let outcome = append_pairs(
+            Some(&existing),
+            vec![pair(r"E:\Docs\report.xlsx", r"\\NAS\Share\Reports")],
+        );
+        assert_eq!(outcome.added.len(), 1);
+        assert!(outcome.skipped_duplicates.is_empty());
+        assert_eq!(outcome.config.pairs.len(), 2);
+        assert_eq!(outcome.config.pairs[0], existing.pairs[0]);
+        assert_eq!(outcome.config.min_sync_interval, existing.min_sync_interval);
+        assert_eq!(outcome.config.idle_after, existing.idle_after);
+        assert_eq!(
+            outcome.config.idle_check_interval,
+            existing.idle_check_interval
+        );
+        assert_eq!(outcome.config.log_rotate_bytes, existing.log_rotate_bytes);
+        assert_eq!(outcome.config.max_bandwidth_mbps, 50);
+        assert!(outcome.config.verify_nas_hash);
+        // Formatted config round-trips with globals and UNC intact.
+        let (again, errors) = parse_config(&format_config(&outcome.config));
+        assert!(errors.is_empty());
+        assert_eq!(again, outcome.config);
+    }
+
+    #[test]
+    fn append_skips_duplicate_sources() {
+        let existing = Config {
+            pairs: vec![pair(r"D:\A\BackupA.fdb", r"\\NAS\Share\A")],
+            ..default_config()
+        };
+        let outcome = append_pairs(
+            Some(&existing),
+            vec![
+                pair(r"D:\A\BackupA.fdb", r"\\NAS\Share\Other"),
+                pair(r"E:\B\BackupB.fdb", r"\\NAS\Share\B"),
+                // Repeated within the same selection: also skipped.
+                pair(r"E:\B\BackupB.fdb", r"\\NAS\Share\B2"),
+            ],
+        );
+        assert_eq!(outcome.added.len(), 1);
+        assert_eq!(outcome.config.pairs.len(), 2);
+        assert_eq!(outcome.skipped_duplicates.len(), 2);
+        assert_eq!(
+            outcome.skipped_duplicates[0],
+            PathBuf::from(r"D:\A\BackupA.fdb")
+        );
+        // Original destination is kept, not overwritten.
+        assert_eq!(
+            outcome.config.pairs[0].nas_folder,
+            PathBuf::from(r"\\NAS\Share\A")
+        );
+    }
+
+    #[test]
+    fn append_prefix_disambiguation_across_old_and_new() {
+        let existing = Config {
+            pairs: vec![pair(r"D:\A\Backup.fdb", r"\\NAS\Share\A")],
+            ..default_config()
+        };
+        let outcome = append_pairs(
+            Some(&existing),
+            vec![
+                pair(r"E:\B\Backup.fdb", r"\\NAS\Share\B"),
+                pair(r"F:\C\Backup.fdb", r"\\NAS\Share\C"),
+            ],
+        );
+        let sources: Vec<PathBuf> = outcome
+            .config
+            .pairs
+            .iter()
+            .map(|pair| pair.source_file.clone())
+            .collect();
+        assert_eq!(assign_prefixes(&sources), vec!["Backup", "Backup-2", "Backup-3"]);
+        let text = format_config(&outcome.config);
+        assert!(text.contains("[Backup]\n"));
+        assert!(text.contains("[Backup-2]\n"));
+        assert!(text.contains("[Backup-3]\n"));
+    }
+
+    #[test]
+    fn append_with_no_prior_config_uses_defaults() {
+        let outcome = append_pairs(
+            None,
+            vec![pair(r"D:\A\BackupA.fdb", r"\\NAS\Share\A")],
+        );
+        assert_eq!(outcome.added.len(), 1);
+        assert_eq!(outcome.config.pairs.len(), 1);
+        assert_eq!(outcome.config.min_sync_interval, Duration::from_secs(900));
+        assert_eq!(outcome.config.idle_after, Duration::from_secs(3600));
+        assert_eq!(outcome.config.idle_check_interval, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn append_nothing_changes_nothing() {
+        // Cancel path at the merge level: no new pairs (dialog
+        // cancelled or only duplicates selected) leaves the
+        // configuration exactly as it was, and the caller does
+        // not rewrite the config file.
+        let existing = Config {
+            pairs: vec![pair(r"D:\A\BackupA.fdb", r"\\NAS\Share\A")],
+            max_bandwidth_mbps: 25,
+            ..default_config()
+        };
+        let outcome = append_pairs(Some(&existing), Vec::new());
+        assert!(outcome.added.is_empty());
+        assert_eq!(outcome.config, existing);
+    }
+
+    #[test]
+    fn save_config_atomic_round_trip_and_overwrite() {
+        let root = std::env::temp_dir().join(format!(
+            "pos-backup-watcher-save-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let config_path = root.join(CONFIG_FILE_NAME);
+        let first = Config {
+            pairs: vec![pair(r"D:\A\BackupA.fdb", r"\\NAS\Share\A")],
+            ..default_config()
+        };
+        save_config_atomic(&config_path, &first).unwrap();
+        let (parsed, errors) =
+            parse_config(&fs::read_to_string(&config_path).unwrap());
+        assert!(errors.is_empty());
+        assert_eq!(parsed, first);
+        // Overwrite with an appended config; no temp/backup files
+        // are left behind.
+        let outcome = append_pairs(
+            Some(&first),
+            vec![pair(r"E:\B\BackupB.fdb", r"\\NAS\Share\B")],
+        );
+        save_config_atomic(&config_path, &outcome.config).unwrap();
+        let (parsed, errors) =
+            parse_config(&fs::read_to_string(&config_path).unwrap());
+        assert!(errors.is_empty());
+        assert_eq!(parsed.pairs.len(), 2);
+        let leftovers: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != CONFIG_FILE_NAME)
+            .collect();
+        assert!(leftovers.is_empty(), "{:?}", leftovers);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_add_flag_parses() {
+        let cli = parse_args(["--add".to_string()].into_iter()).unwrap();
+        assert!(cli.add);
+        assert!(!cli.configure);
     }
 }

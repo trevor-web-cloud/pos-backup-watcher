@@ -1,4 +1,4 @@
-# POS Backup Watcher 0.2 (Rust)
+# POS Backup Watcher 0.3 (Rust)
 
 A single-executable resident watcher for **two or more files of
 any type** — POS2000 database backups (`.fdb`), documents,
@@ -15,11 +15,17 @@ failing never blocks the others. If two source files share the
 same stem (same name in different folders), their ZIP prefixes are
 disambiguated in config order (`Backup`, `Backup-2`, ...) with a
 logged warning, so their ZIPs and retention never collide.
-Version 0.2 is the integrated latest version: general-file backup,
-logon autostart with a settings window, schedule verification,
-single-instance protection, and background mode, on top of the
-0.1 sync engine (multi-file SMB sync, 15-minute throttle, adaptive
-idle, log rotation, network optimisation).
+Version 0.3 adds append mode: the settings window's
+**新增一組備份檔與資料夾** button (and the `--add` flag) appends
+new file/folder pairs to the existing configuration without
+replacing it, so files that live in different folders can be
+added group by group (the Windows picker multi-selects within one
+folder at a time). Version 0.2 was the integrated release:
+general-file backup, logon autostart with a settings window,
+schedule verification, single-instance protection, and background
+mode, on top of the 0.1 sync engine (multi-file SMB sync,
+15-minute throttle, adaptive idle, log rotation, network
+optimisation).
 
 > **Warning: monitor a backup file, not the live running database
 > file.** Copying a Firebird database while it is running can
@@ -30,7 +36,7 @@ idle, log rotation, network optimisation).
 ## Usage
 
 ```
-pos-backup-watcher [--once] [--configure] [--background]
+pos-backup-watcher [--once] [--configure] [--add] [--background]
 pos-backup-watcher --settings
 pos-backup-watcher --install-autostart
 pos-backup-watcher --uninstall-autostart
@@ -53,14 +59,28 @@ pos-backup-watcher --version
   reconfiguring, each folder dialog is pre-filled with that file's
   previously configured folder.
 - **`--configure`** re-opens the selection dialogs (starting from
-  the previously saved locations).
+  the previously saved locations) and **replaces** all configured
+  pairs with the new selection.
+- **Adding files from different folders (append mode, 0.3):** the
+  Windows file picker multi-selects only within one folder, so to
+  monitor files that live in different folders, configure the
+  first group normally, then click **新增一組備份檔與資料夾** in
+  the settings window (or run `--add`) once per additional folder:
+  pick that folder's file(s), then each file's NAS destination
+  folder. New pairs are **appended**; existing pairs and global
+  config keys (throttle, idle, bandwidth, hash verification) are
+  preserved. A source file that is already configured is skipped
+  with a message naming it, never duplicated. Cancelling any
+  dialog aborts the append and leaves the config untouched. With
+  no config yet, append behaves like first-run configuration.
+  Hand-editing the config file (below) also still works.
 - **`--once`** syncs every configured pair once and exits (exit
   code 0 only if every pair succeeded).
 - With no arguments it syncs every pair once at startup, then
   polls all files every 5 seconds and re-syncs only the file that
   changed. Stop it with Ctrl+C. Watch mode is **single-instance**:
   a second copy logs that an instance is already running and exits
-  without syncing (`--once`, `--configure`, and the autostart
+  without syncing (`--once`, `--configure`, `--add`, and the autostart
   management flags bypass the check).
 - **Folder backup is not supported** in this version: one regular
   file per pair. A folder configured manually is logged as an
@@ -74,8 +94,10 @@ in to Windows, built into the software rather than set up by hand:
 - **Settings window (`--settings`)** with buttons (zh-TW labels):
   **安裝開機自動啟動** (install autostart), **移除自動啟動**
   (remove autostart), **測試排程** (test the schedule, PASS/FAIL
-  per item), **重新選擇備份檔與資料夾** (re-pick files/folders),
-  **開啟 log 資料夾** (open the log folder), and 關閉 (close). The
+  per item), **重新選擇備份檔與資料夾** (re-pick files/folders,
+  replacing all pairs), **新增一組備份檔與資料夾** (append new
+  pairs without replacing existing ones), **開啟 log 資料夾**
+  (open the log folder), and 關閉 (close). The
   window shows the current autostart status (installed or not,
   task name, exe path), refreshed after every action, and never
   starts watch mode itself. After first-run configuration is
