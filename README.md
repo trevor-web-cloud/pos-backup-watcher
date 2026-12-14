@@ -118,10 +118,13 @@ pos-backup-watcher --version
 - **Which download:** 64-bit Windows → `...-msvc-crt-static.exe`
   (x64); 32-bit Windows → `...-msvc-crt-static-x86.exe`. The x86
   build also runs on 64-bit Windows, but x64 is preferred there.
-  Windows 10/11 are verified via CI; the exe declares subsystem
-  version 6.01 so Windows 7 SP1 is expected to work but is **not
-  verified on real Windows 7**. Windows XP is not supported
-  (the modern Rust/MSVC toolchain no longer targets XP).
+  Windows 10/11 are verified via CI. Windows 7 and XP are **not
+  supported**: the modern Rust standard library statically
+  imports Windows 8/10 APIs (e.g. `WaitOnAddress`,
+  `GetSystemTimePreciseAsFileTime`, `ProcessPrng`), so the exe
+  will not start on Windows 7 even though it is a single
+  crt-static file; XP would need a separate legacy toolchain
+  build with reduced features.
 
 ## Architecture: resident from logon (autostart)
 

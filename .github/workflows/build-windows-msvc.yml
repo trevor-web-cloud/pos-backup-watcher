@@ -7,7 +7,7 @@ jobs:
   build:
     runs-on: windows-latest
     env:
-      RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=/SUBSYSTEM:CONSOLE,6.01"
+      RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
