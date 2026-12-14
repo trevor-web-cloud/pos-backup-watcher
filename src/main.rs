@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 
 const ZIP_PREFIX: &str = "Backup";
 const KEEP_LATEST: usize = 10;
+/// Default monthly retention: also keep the last version of
+/// each of the most recent 12 calendar months (0.6).
+const DEFAULT_KEEP_MONTHLY_MONTHS: u64 = 12;
 const QUIET_SECONDS: u64 = 15;
 const MAX_WAIT_SECONDS: u64 = 600;
 const POLL_SECONDS: u64 = 5;
@@ -77,7 +80,8 @@ const UI_KEYS: &[&str] = &[
     "open_log_fail", "lang_switched", "picker_files", "picker_add_files",
     "picker_folder_for", "own_skipped", "reselect_none_valid",
     "btn_add_folder", "picker_folders", "nested_skipped", "pairs_count",
-    "pairs_list", "resident_running",
+    "pairs_list", "resident_running", "alert_title", "alert_sync_failed",
+    "alert_config_invalid", "last_failure",
 ];
 
 /// Localized settings-window / picker string. Templates use {}
@@ -217,6 +221,18 @@ fn ui_text(lang: Lang, key: &str) -> &'static str {
         ("pairs_list", Lang::ZhTw) => "目前設定的備份（關閉此視窗即開始監控）：",
         ("pairs_list", Lang::En) => "Configured backups (close this window to start watching):",
         ("pairs_list", Lang::De) => "Konfigurierte Sicherungen (Fenster schließen, um die Überwachung zu starten):",
+        ("alert_title", Lang::ZhTw) => "POS 備份監控：備份失敗警告",
+        ("alert_title", Lang::En) => "POS Backup Watcher: backup failure",
+        ("alert_title", Lang::De) => "POS Backup Watcher: Sicherungsfehler",
+        ("alert_sync_failed", Lang::ZhTw) => "備份失敗（重試後仍失敗）：\n來源：{}\n目的地：{}\n錯誤：{}\n\n詳細紀錄見 log 檔。程式會繼續重試，成功後不再警告。",
+        ("alert_sync_failed", Lang::En) => "Backup failed (still failing after retries):\nSource: {}\nDestination: {}\nError: {}\n\nSee the log file for details. The watcher keeps retrying and stops warning after a success.",
+        ("alert_sync_failed", Lang::De) => "Sicherung fehlgeschlagen (auch nach Wiederholungen):\nQuelle: {}\nZiel: {}\nFehler: {}\n\nDetails stehen im Log. Die Überwachung versucht es weiter und warnt nach Erfolg nicht mehr.",
+        ("alert_config_invalid", Lang::ZhTw) => "設定檔重載失敗，繼續使用先前設定：\n{}\n\n請修正設定檔；修正後會自動套用。",
+        ("alert_config_invalid", Lang::En) => "Config reload failed; keeping the previous configuration:\n{}\n\nPlease fix the config file; it applies automatically once valid.",
+        ("alert_config_invalid", Lang::De) => "Konfiguration konnte nicht neu geladen werden; vorherige Einstellungen bleiben aktiv:\n{}\n\nBitte Konfigurationsdatei korrigieren; sie wird dann automatisch übernommen.",
+        ("last_failure", Lang::ZhTw) => "最近失敗：{}",
+        ("last_failure", Lang::En) => "Last failure: {}",
+        ("last_failure", Lang::De) => "Letzter Fehler: {}",
         ("resident_running", Lang::ZhTw) => "注意：監控程式已在背景常駐執行。此視窗可新增／修改設定，關閉後不會啟動第二份監控；常駐程式會在數秒內自動套用新設定，不需重新啟動。",
         ("resident_running", Lang::En) => "Note: the watcher is already resident in the background. You can add/change settings here; closing this window will not start a second watcher. The resident instance picks up new settings within a few seconds; no restart needed.",
         ("resident_running", Lang::De) => "Hinweis: Die Überwachung läuft bereits resident im Hintergrund. Einstellungen können hier ergänzt/geändert werden; beim Schließen wird keine zweite Überwachung gestartet. Die residente Instanz übernimmt neue Einstellungen innerhalb weniger Sekunden; kein Neustart nötig.",
@@ -249,6 +265,16 @@ struct Config {
     verify_nas_hash: bool,
     /// Settings-window / picker language. Default zh-TW.
     language: Lang,
+    /// Monthly retention (0.6): in addition to the latest 10
+    /// versions, keep the last (newest) version of each of the
+    /// most recent this-many calendar months, by the timestamp
+    /// embedded in the ZIP filename. Default 12; 0 disables.
+    keep_monthly_months: u64,
+    /// Visible failure alert popup (0.6). Default true.
+    alert_on_failure: bool,
+    /// Minimum minutes between repeat alerts for the same
+    /// failing pair. Default 60; 0 = alert on every failure.
+    alert_repeat_minutes: u64,
 }
 
 /// Parse the config file. Preferred format is one section per pair:
@@ -285,6 +311,9 @@ fn parse_config(text: &str) -> (Config, Vec<String>) {
     let mut max_bandwidth_mbps: u64 = 0;
     let mut verify_nas_hash: bool = false;
     let mut language: Lang = Lang::ZhTw;
+    let mut keep_monthly_months: u64 = DEFAULT_KEEP_MONTHLY_MONTHS;
+    let mut alert_on_failure: bool = true;
+    let mut alert_repeat_minutes: u64 = 60;
 
     fn flush_section(
         section: &Option<String>,
@@ -408,6 +437,25 @@ fn parse_config(text: &str) -> (Config, Vec<String>) {
                 "false" | "0" | "no" => verify_nas_hash = false,
                 _ => errors.push(format!("Invalid VerifyNasHash value: {}", value)),
             },
+            "KeepMonthlyMonths" => match value.parse::<u64>() {
+                Ok(v) => keep_monthly_months = v,
+                Err(_) => errors.push(format!(
+                    "Invalid KeepMonthlyMonths value: {} (using {})",
+                    value, DEFAULT_KEEP_MONTHLY_MONTHS
+                )),
+            },
+            "AlertOnFailure" => match value.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => alert_on_failure = true,
+                "false" | "0" | "no" => alert_on_failure = false,
+                _ => errors.push(format!("Invalid AlertOnFailure value: {}", value)),
+            },
+            "AlertRepeatMinutes" => match value.parse::<u64>() {
+                Ok(v) => alert_repeat_minutes = v,
+                Err(_) => errors.push(format!(
+                    "Invalid AlertRepeatMinutes value: {} (using 60)",
+                    value
+                )),
+            },
             "Language" => match Lang::parse(value) {
                 Some(parsed) => language = parsed,
                 None => errors.push(format!(
@@ -466,6 +514,9 @@ fn parse_config(text: &str) -> (Config, Vec<String>) {
             max_bandwidth_mbps,
             verify_nas_hash,
             language,
+            keep_monthly_months,
+            alert_on_failure,
+            alert_repeat_minutes,
         },
         errors,
     )
@@ -495,10 +546,13 @@ fn format_config(config: &Config) -> String {
         out.push_str(&format!("LogRotateBytes={}\n", config.log_rotate_bytes));
     }
     out.push_str(&format!(
-        "MaxBandwidthMbps={}\nVerifyNasHash={}\nLanguage={}\n\n",
+        "MaxBandwidthMbps={}\nVerifyNasHash={}\nLanguage={}\nKeepMonthlyMonths={}\nAlertOnFailure={}\nAlertRepeatMinutes={}\n\n",
         config.max_bandwidth_mbps,
         config.verify_nas_hash,
-        config.language.as_str()
+        config.language.as_str(),
+        config.keep_monthly_months,
+        config.alert_on_failure,
+        config.alert_repeat_minutes
     ));
     for (pair, prefix) in config.pairs.iter().zip(prefixes.iter()) {
         out.push_str(&format!(
@@ -523,6 +577,9 @@ fn default_config() -> Config {
         max_bandwidth_mbps: 0,
         verify_nas_hash: false,
         language: Lang::ZhTw,
+        keep_monthly_months: DEFAULT_KEEP_MONTHLY_MONTHS,
+        alert_on_failure: true,
+        alert_repeat_minutes: 60,
     }
 }
 
@@ -738,9 +795,95 @@ fn is_backup_zip_name(prefix: &str, name: &str) -> bool {
         && bytes[9..].iter().all(|b| b.is_ascii_digit())
 }
 
-/// Given backup ZIP names, return the ones to delete so only the
-/// newest `keep` remain. Names sort chronologically because the
-/// timestamp is YYYYMMDD-HHMMSS.
+/// Calendar month (year, month) of the timestamp embedded in a
+/// backup ZIP name `<prefix>-YYYYMMDD-HHMMSS.zip`, or None when
+/// the timestamp is not a plausible date/time. The filename
+/// timestamp is used, never file mtime: SMB copies can change
+/// mtime, the name cannot drift.
+fn backup_name_month(prefix: &str, name: &str) -> Option<(i64, u32)> {
+    if !is_backup_zip_name(prefix, name) {
+        return None;
+    }
+    let rest = name
+        .strip_prefix(prefix)?
+        .strip_prefix('-')?
+        .strip_suffix(".zip")?;
+    let num = |range: std::ops::Range<usize>| rest.get(range)?.parse::<u32>().ok();
+    let year = num(0..4)? as i64;
+    let month = num(4..6)?;
+    let day = num(6..8)?;
+    let hour = num(9..11)?;
+    let minute = num(11..13)?;
+    let second = num(13..15)?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    Some((year, month))
+}
+
+/// Month index for arithmetic across year boundaries.
+fn month_index(year: i64, month: u32) -> i64 {
+    year * 12 + (month as i64 - 1)
+}
+
+/// Retention plan (0.6): keep the newest `keep` versions overall
+/// PLUS, for each of the most recent `monthly_months` calendar
+/// months ending at `current` (year, month), the last (newest)
+/// version whose filename timestamp falls in that month. A
+/// version kept by either rule survives. Returns (names to
+/// delete, how many monthly representatives were saved beyond
+/// the latest-`keep` rule). Names sort chronologically because
+/// the timestamp is YYYYMMDD-HHMMSS. Unparseable timestamps are
+/// never monthly-kept; they follow the latest-`keep` rule only.
+fn retention_plan(
+    prefix: &str,
+    names: &[String],
+    keep: usize,
+    monthly_months: u64,
+    current: (i64, u32),
+) -> (Vec<String>, usize) {
+    let mut sorted: Vec<String> = names.to_vec();
+    sorted.sort_by(|a, b| b.cmp(a)); // newest first
+    let mut kept: Vec<bool> = vec![false; sorted.len()];
+    for slot in kept.iter_mut().take(keep) {
+        *slot = true;
+    }
+    let mut monthly_saved = 0usize;
+    if monthly_months > 0 {
+        let current_idx = month_index(current.0, current.1);
+        let oldest_idx = current_idx - (monthly_months.min(i64::MAX as u64) as i64) + 1;
+        let mut represented: Vec<i64> = Vec::new();
+        // Newest first, so the first name seen per month is that
+        // month's last version.
+        for (i, name) in sorted.iter().enumerate() {
+            if let Some((year, month)) = backup_name_month(prefix, name) {
+                let idx = month_index(year, month);
+                if idx >= oldest_idx && idx <= current_idx && !represented.contains(&idx) {
+                    represented.push(idx);
+                    if !kept[i] {
+                        kept[i] = true;
+                        monthly_saved += 1;
+                    }
+                }
+            }
+        }
+    }
+    let delete = sorted
+        .into_iter()
+        .zip(kept.iter())
+        .filter(|(_, k)| !**k)
+        .map(|(name, _)| name)
+        .collect();
+    (delete, monthly_saved)
+}
+
+/// Latest-`keep`-only retention (monthly retention disabled).
+#[cfg(test)]
 fn retention_to_delete(names: &[String], keep: usize) -> Vec<String> {
     let mut sorted: Vec<String> = names.to_vec();
     sorted.sort_by(|a, b| b.cmp(a)); // newest first
@@ -874,6 +1017,197 @@ impl AdaptiveState {
 }
 
 
+/// Failure alert state for one pair (0.6): alert on the first
+/// ultimate failure, then at most once per repeat window while
+/// it keeps failing; a success resets it (recovery is logged,
+/// no popup). Pure decision logic for unit tests.
+#[derive(Debug, Clone, Default)]
+struct FailureTracker {
+    failing: bool,
+    last_alert: Option<Instant>,
+    last_failure: Option<(String, String)>, // (local time, error)
+}
+
+impl FailureTracker {
+    /// Record an ultimate failure; returns true when a visible
+    /// alert should be shown now.
+    fn on_failure(
+        &mut self,
+        now: Instant,
+        time_text: &str,
+        error: &str,
+        enabled: bool,
+        repeat: Duration,
+    ) -> bool {
+        let first = !self.failing;
+        self.failing = true;
+        self.last_failure = Some((time_text.to_string(), error.to_string()));
+        if !enabled {
+            return false;
+        }
+        let due = first
+            || repeat.is_zero()
+            || match self.last_alert {
+                None => true,
+                Some(last) => now.saturating_duration_since(last) >= repeat,
+            };
+        if due {
+            self.last_alert = Some(now);
+        }
+        due
+    }
+
+    /// Record a success; returns true when this is a recovery
+    /// from a previously failing state.
+    fn on_success(&mut self) -> bool {
+        let recovered = self.failing;
+        self.failing = false;
+        self.last_alert = None;
+        self.last_failure = None;
+        recovered
+    }
+}
+
+/// Last ultimate sync error, set by sync_one_file_inner failure
+/// paths so callers can alert with a summary while the full
+/// detail stays in the log.
+static LAST_SYNC_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn record_sync_error(error: &str) {
+    if let Ok(mut slot) = LAST_SYNC_ERROR.lock() {
+        *slot = Some(error.to_string());
+    }
+}
+
+fn take_sync_error() -> String {
+    LAST_SYNC_ERROR
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+        .unwrap_or_else(|| "sync failed (see log)".to_string())
+}
+
+const LAST_FAILURE_FILE_NAME: &str = "pos-backup-watcher.last-failure.txt";
+
+/// Persist the last failure summary next to the exe so the
+/// settings window (possibly a second process while the
+/// resident instance runs) can show it. First line is the pair
+/// source path, second line the human summary.
+fn write_last_failure(dir: &Path, source: &Path, summary: &str) {
+    let _ = fs::write(
+        dir.join(LAST_FAILURE_FILE_NAME),
+        format!("{}\n{}\n", source.display(), summary),
+    );
+}
+
+fn clear_last_failure(dir: &Path, source: &Path) {
+    let path = dir.join(LAST_FAILURE_FILE_NAME);
+    if let Ok(text) = fs::read_to_string(&path) {
+        if text.lines().next() == Some(source.display().to_string().as_str()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn read_last_failure(dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(dir.join(LAST_FAILURE_FILE_NAME)).ok()?;
+    text.lines().nth(1).map(|line| line.to_string())
+}
+
+/// Show a non-blocking failure alert. Windows: MessageBoxW on a
+/// detached thread from the resident user session, at most one
+/// alert dialog open at a time (further alerts while one is
+/// open are logged by the caller path and not stacked).
+/// Non-Windows: log only.
+fn show_failure_alert(logger: &Logger, lang: Lang, body: &str) {
+    logger.log(&format!("Failure alert shown: {}", body.replace('\n', " | ")));
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static ALERT_OPEN: AtomicBool = AtomicBool::new(false);
+        if ALERT_OPEN.swap(true, Ordering::SeqCst) {
+            logger.log("Failure alert skipped: a previous alert dialog is still open.");
+            return;
+        }
+        let title = ui_text(lang, "alert_title").to_string();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            use std::os::windows::ffi::OsStrExt;
+            fn wide(text: &str) -> Vec<u16> {
+                std::ffi::OsStr::new(text)
+                    .encode_wide()
+                    .chain([0])
+                    .collect()
+            }
+            // SAFETY: standard MessageBoxW with owned wide
+            // strings that outlive the call; null owner window.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    std::ptr::null_mut(),
+                    wide(&body).as_ptr(),
+                    wide(&title).as_ptr(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                        | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING
+                        | windows_sys::Win32::UI::WindowsAndMessaging::MB_TOPMOST
+                        | windows_sys::Win32::UI::WindowsAndMessaging::MB_SETFOREGROUND,
+                );
+            }
+            ALERT_OPEN.store(false, Ordering::SeqCst);
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = lang;
+    }
+}
+
+/// Apply alert/recovery bookkeeping after one sync attempt of a
+/// pair: visible alert on ultimate failure (throttled), recovery
+/// log + failure-summary clear on success after failure.
+fn note_sync_result(
+    logger: &Logger,
+    dir: &Path,
+    config: &Config,
+    pair: &Pair,
+    tracker: &mut FailureTracker,
+    ok: bool,
+) {
+    if ok {
+        if tracker.on_success() {
+            logger.log(&format!(
+                "[{}] Recovered: sync succeeded again after previous failure(s).",
+                pair.source_file.display()
+            ));
+            clear_last_failure(dir, &pair.source_file);
+        }
+        return;
+    }
+    let error = take_sync_error();
+    let time_text = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let summary = format!(
+        "{} {} -> {}: {}",
+        time_text,
+        pair.source_file.display(),
+        pair.nas_folder.display(),
+        error
+    );
+    write_last_failure(dir, &pair.source_file, &summary);
+    let alert = tracker.on_failure(
+        Instant::now(),
+        &time_text,
+        &error,
+        config.alert_on_failure,
+        Duration::from_secs(config.alert_repeat_minutes.saturating_mul(60)),
+    );
+    if alert {
+        let body = ui_text(config.language, "alert_sync_failed")
+            .replacen("{}", &pair.source_file.display().to_string(), 1)
+            .replacen("{}", &pair.nas_folder.display().to_string(), 1)
+            .replacen("{}", &error, 1);
+        show_failure_alert(logger, config.language, &body);
+    }
+}
+
 /// Per-pair watch state, kept across config hot-reloads for
 /// unchanged pairs so throttle clocks, pending schedules, and
 /// idle state survive a reload (0.5).
@@ -886,6 +1220,7 @@ struct PairState {
     due_at: Option<Instant>,
     missing_reported: bool,
     adaptive: AdaptiveState,
+    alerts: FailureTracker,
 }
 
 impl PairState {
@@ -898,6 +1233,7 @@ impl PairState {
             due_at: None,
             missing_reported: false,
             adaptive: AdaptiveState::new(now),
+            alerts: FailureTracker::default(),
         }
     }
 }
@@ -1708,7 +2044,7 @@ fn write_zip(source: &Path, zip_path: &Path) -> io::Result<ZipOutcome> {
     finish_zip(zip_path, ZipOutcome::default())
 }
 
-fn remove_old_backups(logger: &Logger, nas_folder: &Path, prefix: &str) {
+fn remove_old_backups(logger: &Logger, nas_folder: &Path, prefix: &str, keep_monthly_months: u64) {
     let entries = match fs::read_dir(nas_folder) {
         Ok(entries) => entries,
         Err(e) => {
@@ -1723,12 +2059,28 @@ fn remove_old_backups(logger: &Logger, nas_folder: &Path, prefix: &str) {
             names.push(name);
         }
     }
-    for name in retention_to_delete(&names, KEEP_LATEST) {
+    let now = Local::now();
+    use chrono::Datelike;
+    let (to_delete, monthly_saved) = retention_plan(
+        prefix,
+        &names,
+        KEEP_LATEST,
+        keep_monthly_months,
+        (now.year() as i64, now.month()),
+    );
+    if monthly_saved > 0 {
+        logger.log(&format!(
+            "[{}] Monthly retention kept {} last-of-month version(s) beyond the latest {} (KeepMonthlyMonths={}).",
+            prefix, monthly_saved, KEEP_LATEST, keep_monthly_months
+        ));
+    }
+    for name in to_delete {
         match fs::remove_file(nas_folder.join(&name)) {
             Ok(()) => logger.log(&format!(
-                "[{}] Deleted old backup (keeping latest {} for this file): {} in {}",
+                "[{}] Deleted old backup (keeping latest {} plus last-of-month for {} month(s)): {} in {}",
                 prefix,
                 KEEP_LATEST,
+                keep_monthly_months,
                 name,
                 nas_folder.display()
             )),
@@ -1790,6 +2142,7 @@ fn sync_one_file(
     already_stable: bool,
     max_bandwidth_mbps: u64,
     verify_nas_hash: bool,
+    keep_monthly_months: u64,
 ) -> bool {
     let ok = sync_one_file_inner(
         logger,
@@ -1799,6 +2152,7 @@ fn sync_one_file(
         already_stable,
         max_bandwidth_mbps,
         verify_nas_hash,
+        keep_monthly_months,
     );
     logger.check_rotation();
     ok
@@ -1812,6 +2166,7 @@ fn sync_one_file_inner(
     already_stable: bool,
     max_bandwidth_mbps: u64,
     verify_nas_hash: bool,
+    keep_monthly_months: u64,
 ) -> bool {
     let started = Instant::now();
     let label = source_file.display().to_string();
@@ -1826,6 +2181,7 @@ fn sync_one_file_inner(
             "[{}] Source not found, skipping.",
             label
         ));
+        record_sync_error("source not found");
         return false;
     }
     // Re-check stability at sync time unless the caller just did
@@ -1836,6 +2192,7 @@ fn sync_one_file_inner(
             "[{}] Timed out waiting for the file to settle ({}s), giving up this round.",
             label, MAX_WAIT_SECONDS
         ));
+        record_sync_error("source did not settle in time");
         return false;
     }
 
@@ -1905,12 +2262,14 @@ fn sync_one_file_inner(
                 logger.log(&format!("[{}] Source changed while zipping, retrying...", label));
                 if attempt < 3 && !wait_stable(logger, source_file, &label) {
                     logger.log(&format!("[{}] Timed out waiting for the file to settle, giving up this round.", label));
+                    record_sync_error("source did not settle in time");
                     return false;
                 }
             }
             Err(e) => {
                 let _ = fs::remove_file(&candidate);
                 logger.log(&format!("[{}] Failed: {}", label, e));
+                record_sync_error(&format!("zip failed: {}", e));
                 return false;
             }
         }
@@ -1919,6 +2278,7 @@ fn sync_one_file_inner(
         Some(v) => v,
         None => {
             logger.log(&format!("[{}] Source kept changing while zipping, giving up this round.", label));
+            record_sync_error("source kept changing while zipping");
             return false;
         }
     };
@@ -1942,7 +2302,7 @@ fn sync_one_file_inner(
                 local_zip_hash
             ));
             let _ = fs::remove_file(&local_zip);
-            remove_old_backups(logger, nas_folder, prefix);
+            remove_old_backups(logger, nas_folder, prefix, keep_monthly_months);
             return true;
         }
     }
@@ -2019,7 +2379,7 @@ fn sync_one_file_inner(
                 local_zip_hash,
                 elapsed
             ));
-            remove_old_backups(logger, nas_folder, prefix);
+            remove_old_backups(logger, nas_folder, prefix, keep_monthly_months);
             true
         }
         Err(e) => {
@@ -2030,6 +2390,7 @@ fn sync_one_file_inner(
                 nas_folder.display(),
                 e
             ));
+            record_sync_error(&e.to_string());
             false
         }
     }
@@ -3400,12 +3761,13 @@ mod settings_window {
     }
 
     unsafe fn refresh_status() {
-        let Some((logger_ptr, status, lang, config_path)) = with_state(|state| {
+        let Some((logger_ptr, status, lang, config_path, dir)) = with_state(|state| {
             (
                 state.logger,
                 state.status,
                 state.lang,
                 state.config_path.clone(),
+                state.dir.clone(),
             )
         }) else {
             return;
@@ -3423,11 +3785,18 @@ mod settings_window {
                 .replacen("{}", AUTOSTART_TASK_NAME, 1),
         };
         let pairs = configured_pairs(&config_path);
-        let text = format!(
+        let mut text = format!(
             "{}\r\n{}",
             text,
             ui_text(lang, "pairs_count").replacen("{}", &pairs.len().to_string(), 1)
         );
+        if let Some(summary) = read_last_failure(&dir) {
+            text = format!(
+                "{}\r\n{}",
+                text,
+                ui_text(lang, "last_failure").replacen("{}", &summary, 1)
+            );
+        }
         set_text(status, &text);
     }
 
@@ -3988,7 +4357,7 @@ fn print_help() {
          zip it (one file per ZIP, any file type) to that file's\n\
          own NAS folder as\n\
          <FileStem>-YYYYMMDD-HHMMSS.zip (source file local mtime),\n\
-         keeping only the latest {} versions per file. Syncs of the\n         same file are throttled to at most one per 15 minutes\n         (MinSyncIntervalMinutes in the config; 0 = immediate),\n         with changes inside the window coalesced into a trailing\n         sync at the scheduled time.\n\
+         keeping the latest {} versions per file plus the last version of each of the most recent KeepMonthlyMonths months (default 12). Syncs of the\n         same file are throttled to at most one per 15 minutes\n         (MinSyncIntervalMinutes in the config; 0 = immediate),\n         with changes inside the window coalesced into a trailing\n         sync at the scheduled time.\n\
          \n\
          On first run (or with --configure) native dialogs ask for the\n\
          backup file(s) (multi-select), then one NAS folder dialog per\n         file; the choice\n\
@@ -4388,12 +4757,13 @@ fn main() {
         ));
     }
     logger.log(&format!(
-        "Timing: active poll {}s, min sync interval {}s, idle after {}s unchanged, idle check every {}s, keep latest {} versions per file",
+        "Timing: active poll {}s, min sync interval {}s, idle after {}s unchanged, idle check every {}s, keep latest {} versions per file plus last-of-month for {} month(s)",
         POLL_SECONDS,
         config.min_sync_interval.as_secs(),
         config.idle_after.as_secs(),
         config.idle_check_interval.as_secs(),
-        KEEP_LATEST
+        KEEP_LATEST,
+        config.keep_monthly_months
     ));
     let sources: Vec<PathBuf> = config.pairs.iter().map(|p| p.source_file.clone()).collect();
     let prefixes = assign_prefixes(&sources);
@@ -4412,7 +4782,10 @@ fn main() {
         // --once bypasses the throttle entirely.
         let mut all_ok = true;
         for (pair, prefix) in config.pairs.iter().zip(prefixes.iter()) {
-            if !sync_one_file(&logger, &pair.source_file, prefix, &pair.nas_folder, false, config.max_bandwidth_mbps, config.verify_nas_hash) {
+            let ok = sync_one_file(&logger, &pair.source_file, prefix, &pair.nas_folder, false, config.max_bandwidth_mbps, config.verify_nas_hash, config.keep_monthly_months);
+            let mut tracker = FailureTracker::default();
+            note_sync_result(&logger, &dir, &config, pair, &mut tracker, ok);
+            if !ok {
                 all_ok = false;
             }
         }
@@ -4470,8 +4843,9 @@ fn main() {
         ));
     }
     logger.log(&format!(
-        "Each file syncs to its own folder as <FileStem>-YYYYMMDD-HHMMSS.zip, keeping latest {} versions per file; minimum sync interval per file: {}s; idle after {}s unchanged, idle check every {}s (Ctrl+C to stop)",
+        "Each file syncs to its own folder as <FileStem>-YYYYMMDD-HHMMSS.zip, keeping latest {} versions per file plus last-of-month for {} month(s); minimum sync interval per file: {}s; idle after {}s unchanged, idle check every {}s (Ctrl+C to stop)",
         KEEP_LATEST,
+        config.keep_monthly_months,
         config.min_sync_interval.as_secs(),
         config.idle_after.as_secs(),
         config.idle_check_interval.as_secs()
@@ -4502,6 +4876,7 @@ fn main() {
     // config file every poll cycle and applies added/removed/
     // changed pairs and global settings without a restart.
     let mut config_watcher = ConfigWatcher::new(config_path.clone());
+    let mut config_alerts = FailureTracker::default();
     let mut next_config_check = Instant::now() + Duration::from_secs(POLL_SECONDS);
     logger.log(
         "Config hot-reload active: changes to the config file (settings window or hand edits) are picked up within a few seconds; no restart needed.",
@@ -4512,7 +4887,9 @@ fn main() {
     for i in 0..watch.len() {
         let pair = watch[i].pair.clone();
         let prefix = watch[i].prefix.clone();
-        if sync_one_file(&logger, &pair.source_file, &prefix, &pair.nas_folder, false, config.max_bandwidth_mbps, config.verify_nas_hash) {
+        let ok = sync_one_file(&logger, &pair.source_file, &prefix, &pair.nas_folder, false, config.max_bandwidth_mbps, config.verify_nas_hash, config.keep_monthly_months);
+        note_sync_result(&logger, &dir, &config, &pair, &mut watch[i].state.alerts, ok);
+        if ok {
             watch[i].state.last_sync = Some(Instant::now());
         } else {
             watch[i].state.pending = true;
@@ -4615,17 +4992,33 @@ fn main() {
                         }
                         logger.set_max_bytes(new_config.log_rotate_bytes);
                         config = new_config;
+                        if config_alerts.on_success() {
+                            logger.log("Config hot-reload: configuration valid again after previous reload failure.");
+                        }
                         logger.log(&format!(
-                            "Config hot-reload applied: {} pair(s) watching; min sync interval {}s, idle after {}s, idle check {}s.",
+                            "Config hot-reload applied: {} pair(s) watching; min sync interval {}s, idle after {}s, idle check {}s, keep monthly {} month(s).",
                             watch.len(),
                             config.min_sync_interval.as_secs(),
                             config.idle_after.as_secs(),
-                            config.idle_check_interval.as_secs()
+                            config.idle_check_interval.as_secs(),
+                            config.keep_monthly_months
                         ));
                     }
                 }
                 ConfigReload::Invalid(reason) => {
                     logger.log(&format!("Config hot-reload: {}", reason));
+                    let time_text = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                    if config_alerts.on_failure(
+                        Instant::now(),
+                        &time_text,
+                        &reason,
+                        config.alert_on_failure,
+                        Duration::from_secs(config.alert_repeat_minutes.saturating_mul(60)),
+                    ) {
+                        let body = ui_text(config.language, "alert_config_invalid")
+                            .replacen("{}", &reason, 1);
+                        show_failure_alert(&logger, config.language, &body);
+                    }
                 }
                 ConfigReload::Pending | ConfigReload::Unchanged => {}
             }
@@ -4641,7 +5034,7 @@ fn main() {
                 watch[i].needs_initial_sync = false;
                 logger.log(&format!("[{}] Initial sync for newly added pair.", label));
                 let prefix = watch[i].prefix.clone();
-                if sync_one_file(
+                let ok = sync_one_file(
                     &logger,
                     &pair.source_file,
                     &prefix,
@@ -4649,7 +5042,10 @@ fn main() {
                     false,
                     config.max_bandwidth_mbps,
                     config.verify_nas_hash,
-                ) {
+                    config.keep_monthly_months,
+                );
+                note_sync_result(&logger, &dir, &config, &pair, &mut watch[i].state.alerts, ok);
+                if ok {
                     watch[i].state.last_sync = Some(Instant::now());
                     watch[i].state.pending = false;
                     watch[i].state.due_at = None;
@@ -4677,7 +5073,7 @@ fn main() {
                             "[{}] Throttled/coalesced sync firing now.",
                             label
                         ));
-                        if sync_one_file(
+                        let ok = sync_one_file(
                             &logger,
                             &pair.source_file,
                             &watch[i].prefix.clone(),
@@ -4685,7 +5081,10 @@ fn main() {
                             false,
                             config.max_bandwidth_mbps,
                             config.verify_nas_hash,
-                        ) {
+                            config.keep_monthly_months,
+                        );
+                        note_sync_result(&logger, &dir, &config, &pair, &mut watch[i].state.alerts, ok);
+                        if ok {
                             watch[i].state.last_sync = Some(Instant::now());
                             watch[i].state.pending = false;
                             watch[i].state.pending_logged = false;
@@ -4760,7 +5159,7 @@ fn main() {
                             };
                             match decision {
                                 ThrottleDecision::SyncNow => {
-                                    if sync_one_file(
+                                    let ok = sync_one_file(
                                         &logger,
                                         &pair.source_file,
                                         &watch[i].prefix.clone(),
@@ -4768,7 +5167,10 @@ fn main() {
                                         true,
                                         config.max_bandwidth_mbps,
                                         config.verify_nas_hash,
-                                    ) {
+                                        config.keep_monthly_months,
+                                    );
+                                    note_sync_result(&logger, &dir, &config, &pair, &mut watch[i].state.alerts, ok);
+                                    if ok {
                                         watch[i].state.last_sync = Some(Instant::now());
                                         watch[i].state.pending = false;
                                         watch[i].state.pending_logged = false;
@@ -4906,6 +5308,155 @@ mod tests {
     }
 
     #[test]
+    fn monthly_retention_keeps_last_of_each_month() {
+        // 15 versions in Dec 2026 (latest-10 covers Dec 6..15),
+        // plus Nov and Oct versions. Monthly rule saves the last
+        // version of Nov and Oct, not the first.
+        let mut names: Vec<String> = (1..=15)
+            .map(|d| format!("Backup-202612{:02}-120000.zip", d))
+            .collect();
+        names.push("Backup-20261101-120000.zip".to_string());
+        names.push("Backup-20261130-235959.zip".to_string());
+        names.push("Backup-20261015-120000.zip".to_string());
+        names.push("Backup-20261031-120000.zip".to_string());
+        let (delete, saved) = retention_plan("Backup", &names, 10, 12, (2026, 12));
+        assert_eq!(saved, 2);
+        assert!(delete.contains(&"Backup-20261101-120000.zip".to_string()));
+        assert!(delete.contains(&"Backup-20261015-120000.zip".to_string()));
+        assert!(!delete.contains(&"Backup-20261130-235959.zip".to_string()));
+        assert!(!delete.contains(&"Backup-20261031-120000.zip".to_string()));
+        // Dec 1..5 fall out of latest-10 and are not Dec's last.
+        for d in 1..=5 {
+            assert!(delete.contains(&format!("Backup-202612{:02}-120000.zip", d)));
+        }
+        assert_eq!(delete.len(), 7);
+    }
+
+    #[test]
+    fn monthly_retention_window_expires_and_zero_disables() {
+        // Current Jan 2027, keep 12 months: Jan 2026 is the 13th
+        // month back, its representative is deleted; Feb 2026 is
+        // the oldest kept month. Dec->Jan year boundary included.
+        let mut names: Vec<String> = (1..=12)
+            .map(|d| format!("Backup-202701{:02}-120000.zip", d))
+            .collect();
+        names.push("Backup-20261231-120000.zip".to_string());
+        names.push("Backup-20260228-120000.zip".to_string());
+        names.push("Backup-20260131-120000.zip".to_string());
+        let (delete, saved) = retention_plan("Backup", &names, 10, 12, (2027, 1));
+        assert_eq!(saved, 2); // Dec 2026 + Feb 2026 representatives
+        assert!(delete.contains(&"Backup-20260131-120000.zip".to_string()));
+        assert!(!delete.contains(&"Backup-20261231-120000.zip".to_string()));
+        assert!(!delete.contains(&"Backup-20260228-120000.zip".to_string()));
+        // Disabled: plain latest-10.
+        let (delete0, saved0) = retention_plan("Backup", &names, 10, 0, (2027, 1));
+        assert_eq!(saved0, 0);
+        assert_eq!(delete0.len(), names.len() - 10);
+        assert!(delete0.contains(&"Backup-20261231-120000.zip".to_string()));
+    }
+
+    #[test]
+    fn monthly_retention_current_month_and_unparseable() {
+        // Current month's last version outside latest-10 (many
+        // future-dated names) is still monthly-kept; names with
+        // implausible timestamps are never monthly-kept.
+        let mut names: Vec<String> = (1..=12)
+            .map(|d| format!("Backup-202701{:02}-120000.zip", d))
+            .collect();
+        names.push("Backup-20261231-120000.zip".to_string());
+        names.push("Backup-20261301-120000.zip".to_string()); // month 13
+        names.push("Backup-20261232-120000.zip".to_string()); // day 32
+        let (delete, saved) = retention_plan("Backup", &names, 10, 12, (2026, 12));
+        assert_eq!(saved, 1);
+        assert!(!delete.contains(&"Backup-20261231-120000.zip".to_string()));
+        assert!(delete.contains(&"Backup-20261301-120000.zip".to_string()));
+        assert!(delete.contains(&"Backup-20261232-120000.zip".to_string()));
+        assert_eq!(backup_name_month("Backup", "Backup-20261231-120000.zip"), Some((2026, 12)));
+        assert_eq!(backup_name_month("Backup", "Backup-20261301-120000.zip"), None);
+        assert_eq!(backup_name_month("Backup", "Other-20261231-120000.zip"), None);
+    }
+
+    #[test]
+    fn monthly_retention_folder_prefix_and_config_key() {
+        // Folder pairs use the folder-name prefix; same rule.
+        let mut names: Vec<String> = (1..=12)
+            .map(|d| format!("MyData-202612{:02}-120000.zip", d))
+            .collect();
+        names.push("MyData-20261130-120000.zip".to_string());
+        let (delete, saved) = retention_plan("MyData", &names, 10, 12, (2026, 12));
+        assert_eq!(saved, 1);
+        assert!(!delete.contains(&"MyData-20261130-120000.zip".to_string()));
+        // Config key: default 12, explicit value, 0 disables,
+        // invalid falls back to default with an error, round-trip.
+        let base = "[BackupA]\nSourceFile=D:\\BackupA.fdb\nNasFolder=\\\\NAS\\Share\\A\n";
+        let (config, errors) = parse_config(base);
+        assert!(errors.is_empty());
+        assert_eq!(config.keep_monthly_months, 12);
+        let (config, _) = parse_config(&format!("KeepMonthlyMonths=24\n\n{}", base));
+        assert_eq!(config.keep_monthly_months, 24);
+        assert!(format_config(&config).contains("KeepMonthlyMonths=24"));
+        let (config, _) = parse_config(&format!("KeepMonthlyMonths=0\n\n{}", base));
+        assert_eq!(config.keep_monthly_months, 0);
+        let (config, errors) = parse_config(&format!("KeepMonthlyMonths=abc\n\n{}", base));
+        assert_eq!(config.keep_monthly_months, 12);
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn failure_alert_throttle_and_recovery() {
+        let t0 = Instant::now();
+        let repeat = Duration::from_secs(3600);
+        let mut tracker = FailureTracker::default();
+        // First failure alerts, immediate repeat does not.
+        assert!(tracker.on_failure(t0, "2026-12-14 18:44:00", "NAS unreachable", true, repeat));
+        assert!(!tracker.on_failure(t0 + Duration::from_secs(60), "t", "still down", true, repeat));
+        // After the repeat window it alerts again.
+        assert!(tracker.on_failure(t0 + Duration::from_secs(3600), "t", "still down", true, repeat));
+        // Recovery resets: next failure is a first failure again.
+        assert!(tracker.on_success());
+        assert!(!tracker.on_success());
+        assert!(tracker.on_failure(t0 + Duration::from_secs(3660), "t", "down again", true, repeat));
+        // Disabled: tracked but never alerts; enabling later
+        // alerts on the next failure.
+        let mut quiet = FailureTracker::default();
+        assert!(!quiet.on_failure(t0, "t", "down", false, repeat));
+        assert!(quiet.failing);
+        assert!(quiet.on_failure(t0 + Duration::from_secs(60), "t", "down", true, repeat));
+        // Repeat 0: every failure alerts.
+        let mut every = FailureTracker::default();
+        assert!(every.on_failure(t0, "t", "down", true, Duration::ZERO));
+        assert!(every.on_failure(t0 + Duration::from_secs(1), "t", "down", true, Duration::ZERO));
+        // Last-failure summary file round-trip + clear by pair.
+        let root = std::env::temp_dir().join(format!("pos-watcher-alert-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = PathBuf::from(r"D:\Backup\BackupA.fdb");
+        write_last_failure(&root, &source, "2026-12-14 18:44:00 BackupA -> NAS: down");
+        assert_eq!(
+            read_last_failure(&root).as_deref(),
+            Some("2026-12-14 18:44:00 BackupA -> NAS: down")
+        );
+        clear_last_failure(&root, Path::new(r"D:\Backup\Other.fdb"));
+        assert!(read_last_failure(&root).is_some());
+        clear_last_failure(&root, &source);
+        assert!(read_last_failure(&root).is_none());
+        let _ = fs::remove_dir_all(&root);
+        // Alert config keys parse + round-trip.
+        let base = "[BackupA]\nSourceFile=D:\\BackupA.fdb\nNasFolder=\\\\NAS\\Share\\A\n";
+        let (config, errors) = parse_config(base);
+        assert!(errors.is_empty());
+        assert!(config.alert_on_failure);
+        assert_eq!(config.alert_repeat_minutes, 60);
+        let (config, _) = parse_config(&format!("AlertOnFailure=false\nAlertRepeatMinutes=0\n\n{}", base));
+        assert!(!config.alert_on_failure);
+        assert_eq!(config.alert_repeat_minutes, 0);
+        assert!(format_config(&config).contains("AlertOnFailure=false"));
+        let (config, errors) = parse_config(&format!("AlertRepeatMinutes=abc\n\n{}", base));
+        assert_eq!(config.alert_repeat_minutes, 60);
+        assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
     fn duplicate_stems_are_disambiguated_in_order() {
         let sources = vec![
             PathBuf::from(r"D:\A\Backup.fdb"),
@@ -5021,6 +5572,9 @@ mod tests {
             max_bandwidth_mbps: 0,
             verify_nas_hash: false,
             language: Lang::ZhTw,
+            keep_monthly_months: DEFAULT_KEEP_MONTHLY_MONTHS,
+            alert_on_failure: true,
+            alert_repeat_minutes: 60,
         };
         let (parsed, errors) = parse_config(&format_config(&config));
         assert!(errors.is_empty());
@@ -5681,7 +6235,7 @@ mod tests {
             }
             let prefix = file_stem_str(&source);
             assert!(
-                sync_one_file(&logger, &source, &prefix, &dest, true, 0, false),
+                sync_one_file(&logger, &source, &prefix, &dest, true, 0, false, DEFAULT_KEEP_MONTHLY_MONTHS),
                 "sync {}",
                 name
             );
@@ -5722,14 +6276,15 @@ mod tests {
             &folder_dest,
             true,
             0,
-            false
+            false,
+            DEFAULT_KEEP_MONTHLY_MONTHS
         ));
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn release_version_is_short() {
-        assert_eq!(release_version(), "0.5");
+        assert_eq!(release_version(), "0.6");
     }
 
     fn pair(source: &str, nas: &str) -> Pair {
@@ -5750,6 +6305,9 @@ mod tests {
             max_bandwidth_mbps: 50,
             verify_nas_hash: true,
             language: Lang::De,
+            keep_monthly_months: 24,
+            alert_on_failure: false,
+            alert_repeat_minutes: 30,
         };
         let outcome = append_pairs(
             Some(&existing),
@@ -6040,7 +6598,7 @@ mod tests {
             .unwrap();
         }
         let logger = Logger::new(root.join("test.log"), LOG_MAX_BYTES);
-        assert!(sync_one_file(&logger, &src, "MyData", &dest, true, 0, false));
+        assert!(sync_one_file(&logger, &src, "MyData", &dest, true, 0, false, DEFAULT_KEEP_MONTHLY_MONTHS));
         let zips: Vec<PathBuf> = fs::read_dir(&dest)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -6173,6 +6731,7 @@ mod tests {
                 due_at: None,
                 missing_reported: false,
                 adaptive: AdaptiveState::new(Instant::now()),
+                alerts: FailureTracker::default(),
             },
             needs_initial_sync: false,
         }
@@ -6341,7 +6900,8 @@ mod tests {
             &added.pair.nas_folder,
             true,
             0,
-            false
+            false,
+            DEFAULT_KEEP_MONTHLY_MONTHS
         ));
         let zips: Vec<PathBuf> = fs::read_dir(&dest_b)
             .unwrap()

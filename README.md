@@ -1,4 +1,4 @@
-# POS Backup Watcher 0.5 (Rust)
+# POS Backup Watcher 0.6 (Rust)
 
 A single-executable resident watcher for **two or more files of
 any type** — POS2000 database backups (`.fdb`), documents,
@@ -8,14 +8,19 @@ file (exactly one file per ZIP, original filename preserved inside)
 and syncs it to that file's NAS folder as
 `<FileStem>-YYYYMMDD-HHMMSS.zip` (e.g. `BackupA-20261212-161530.zip`;
 the date/time is that source file's local modification time),
-keeping only the **latest 10 versions per file** in its folder.
+keeping the **latest 10 versions per file** plus the **last
+version of each of the most recent 12 months** in its folder.
 Each file is handled independently: its own change detection,
 wait-stable check, ZIP, destination, and retention. One file
 failing never blocks the others. If two source files share the
 same stem (same name in different folders), their ZIP prefixes are
 disambiguated in config order (`Backup`, `Backup-2`, ...) with a
 logged warning, so their ZIPs and retention never collide.
-Version 0.5 adds **config hot-reload**: the resident instance
+Version 0.6 adds **monthly retention** (in addition to the
+latest 10, the last version of each of the most recent
+`KeepMonthlyMonths` calendar months is kept, default 12) and
+**failure alerts** (a visible popup when a sync ultimately
+fails, throttled to once per hour per pair). Version 0.5 added **config hot-reload**: the resident instance
 polls the config file every 5 seconds and applies added, removed,
 or changed pairs and global settings within a few seconds — pairs
 added in the settings window while the watcher is resident start
@@ -270,8 +275,11 @@ is **Deflated** as before.
    the NAS never holds a half-written ZIP. Re-syncing the same
    backup produces the same filename and overwrites it.
 4. Delete older ZIPs **for that prefix in that folder only** so
-   only its latest 10 versions remain. Other files, and other
-   pairs' folders, are untouched.
+   its latest 10 versions remain, **plus** the last (newest)
+   version of each of the most recent `KeepMonthlyMonths`
+   calendar months (default 12, by the timestamp embedded in
+   the filename). A version kept by either rule survives.
+   Other files, and other pairs' folders, are untouched.
 5. Log every sync (timestamp, final path, size, SHA-256) and
    every deletion to the console and to
    `pos-backup-watcher.log` next to the executable. A missing
@@ -303,7 +311,11 @@ How the balance works in Active:
   (**trailing sync**). So a change waits at most ~15 minutes
   (bounded delay), and load is at most 4 syncs/hour/file
   (bounded load). With keep-latest-10, 10 versions therefore
-  cover at least 2.5 hours, longer when changes are less frequent.
+  cover at least 2.5 hours, longer when changes are less
+  frequent — and monthly retention stretches the horizon:
+  syncing every 15 minutes, the latest 10 cover hours while
+  the last-of-month representatives cover 12 months, so a
+  problem discovered months later still has a restore point.
 - A **failed** sync does not start a new throttle window. It is
   logged, stays pending, and retries after 60 seconds (or after
   the configured interval if that is shorter), so a failing SMB
@@ -337,6 +349,54 @@ Second-based overrides (`MinSyncIntervalSeconds`,
 `IdleAfterSeconds`, `IdleCheckIntervalSeconds`) are accepted as
 advanced/test keys and win over the minute keys. Invalid values
 fall back to the defaults with a logged warning.
+
+## Retention: latest 10 plus monthly representatives
+
+Cleanup runs after each pair's successful sync and deletes only
+that prefix's ZIPs in that pair's folder. A version survives if
+either rule keeps it:
+
+- **Latest 10** versions overall, or
+- **Last version of the month**: for each of the most recent
+  `KeepMonthlyMonths` calendar months (global config key,
+  default `12`; `0` disables monthly retention), the newest
+  version whose filename timestamp falls in that month. The
+  filename timestamp decides the month, never file mtime (SMB
+  copies can change mtime). When a monthly representative
+  expires out of the window it is deleted at the next cleanup;
+  the log records deletions and how many last-of-month
+  versions monthly retention saved beyond the latest 10.
+
+Example: a backup changing every 15 minutes produces versions
+whose latest 10 cover about 2.5 hours, but the monthly
+representatives still hold one restore point per month for a
+year. Folder backups follow the same rule per folder prefix.
+
+## Failure alerts
+
+When a sync **ultimately fails** (after the built-in retries —
+including a destination unreachable at startup sync), a visible
+alert popup appears in the user session, even when the watcher
+runs resident via `--background`. It names the source,
+destination, and error summary in the configured language
+(Traditional Chinese / English / Deutsch); full detail stays
+in the log. The popup is non-blocking (separate thread, at
+most one alert dialog open at a time) and never stalls the
+watch loop.
+
+Throttling: the first failure of a pair alerts, then at most
+once per `AlertRepeatMinutes` (global config key, default
+`60`; `0` alerts on every failure) while it keeps failing.
+`AlertOnFailure=false` disables popups entirely. When a
+previously failing pair syncs successfully again, recovery is
+logged (no popup). The same mechanism alerts when a config
+hot-reload is invalid and the previous configuration keeps
+running. Transient retry attempts that eventually succeed,
+skipped locked files inside a folder backup, and retention
+deletion failures are log-only, never popups. The settings
+window status area shows the last failure summary (time, pair,
+error) when one is outstanding; it clears after that pair's
+next success. Alert settings hot-reload like other global keys.
 
 ## Memory use
 
@@ -397,7 +457,8 @@ inside one SMB share and the NAS never holds a half-written ZIP.
 A same-timestamp re-sync removes the existing file first, then
 renames. The copy + rename is retried up to 3 times (a few seconds
 apart) for transient SMB disconnects or locks; each failed attempt
-is logged. Old-version cleanup (keep latest 10 per file) runs only
+is logged. Old-version cleanup (keep latest 10 per file plus monthly
+representatives) runs only
 after that pair's successful sync, and only deletes that prefix's
 ZIPs in that pair's folder; a deletion failure (locked file,
 permission) is logged and does not fail the sync. Only subfolders
@@ -424,7 +485,8 @@ NasFolder=\\NAS\Share\POS2000-B
 
 `SourceFile=` may point to a **folder** for folder backup (the
 key name is kept for compatibility with 0.2 configs). Global keys
-(throttle, idle, bandwidth, `VerifyNasHash`, `Language`) sit
+(throttle, idle, bandwidth, `VerifyNasHash`, `Language`,
+`KeepMonthlyMonths`, `AlertOnFailure`, `AlertRepeatMinutes`) sit
 above the sections and are preserved by append/reconfigure
 writes.
 

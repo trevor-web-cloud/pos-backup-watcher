@@ -1,9 +1,9 @@
 [package]
 name = "pos-backup-watcher"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Watch a POS2000 database backup file and sync timestamped ZIP copies to a NAS folder, keeping the latest 10 versions"
+description = "Watch a POS2000 database backup file and sync timestamped ZIP copies to a NAS folder, keeping the latest 10 versions plus monthly representatives"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
