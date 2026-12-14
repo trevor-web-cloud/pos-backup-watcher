@@ -338,6 +338,38 @@ Second-based overrides (`MinSyncIntervalSeconds`,
 advanced/test keys and win over the minute keys. Invalid values
 fall back to the defaults with a logged warning.
 
+## Memory use
+
+The resident watcher is small and does not grow with the number
+of monitored pairs or the size of the backups. Measured locally
+on 2026-12-14 (Linux release build, `--watch`, after startup
+sync): **1 pair RSS 3,572 KiB, 10 pairs 4,316 KiB, 50 pairs
+4,344 KiB** — the base process is about 3.5-4.5 MB and the
+per-pair increment is negligible (a pair's state is a few
+timestamps and flags). The Windows working set is expected to be
+the same order of magnitude; it has not been measured on
+Windows yet.
+
+Sync peaks are bounded by fixed buffers, regardless of file or
+folder size: zipping, SHA-256, and the NAS copy all stream
+through 1 MiB buffers, syncs run sequentially (never in
+parallel), and no whole file is ever loaded into memory. Folder
+signature scans retain only aggregates (file count, total size,
+newest mtime) and folder ZIPs stream entries as the tree walk
+visits them, so a folder with 10,000+ files does not retain a
+file list (covered by a unit test). The log is appended line by
+line with no in-memory accumulation, and rotation streams.
+Config hot-reload diffing frees removed pairs' state.
+
+The one theoretical growth vector is directory listing: an
+extremely large destination folder makes the retention listing
+(and an extremely wide source directory makes one walk step)
+allocate in proportion to that folder's entry count, and
+extremely deep/long paths allocate in proportion to path
+length. Both are bounded by the folder itself and freed after
+each sync. There is no auto-restart or memory-trim hack; none
+is needed.
+
 ## SMB / NAS share
 
 Each destination folder is an SMB share (different pairs may use

@@ -1004,9 +1004,23 @@ struct ConfigSignature {
     hash: String,
 }
 
+/// Config files are a few hundred bytes per pair; anything far
+/// larger is not a config. Capping the read keeps the 5-second
+/// hot-reload poll bounded even if the file is replaced by
+/// something huge (memory audit, 0.5).
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
 fn config_signature(path: &Path) -> Option<ConfigSignature> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok();
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Some(ConfigSignature {
+            len: meta.len(),
+            modified,
+            hash: format!("oversized:{}", meta.len()),
+        });
+    }
     let bytes = fs::read(path).ok()?;
-    let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     Some(ConfigSignature {
@@ -1084,6 +1098,15 @@ impl ConfigWatcher {
         }
         // Same signature on two consecutive polls: stable.
         self.candidate = None;
+        if sig.len > MAX_CONFIG_BYTES {
+            self.invalid_reported = Some(sig.clone());
+            return ConfigReload::Invalid(format!(
+                "config file {} is {} bytes (limit {}); keeping the previous configuration",
+                self.path.display(),
+                sig.len,
+                MAX_CONFIG_BYTES
+            ));
+        }
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(e) => {
@@ -1302,7 +1325,7 @@ impl Logger {
 /// Metadata only, never file contents, so polling a folder on
 /// SMB stays cheap; a same-size same-mtime content rewrite is
 /// the accepted blind spot (documented in README).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Signature {
     file_count: u64,
     total_size: u64,
@@ -1310,111 +1333,120 @@ struct Signature {
     dir_count: u64,
 }
 
-#[derive(Debug, Clone)]
-struct TreeEntry {
-    absolute: PathBuf,
-    /// Path inside the ZIP, '/'-separated, top folder as root.
-    zip_name: String,
-    is_dir: bool,
-}
+/// Cap on retained skipped-file names (memory audit, 0.5): the
+/// total count is always exact, but only the first names are
+/// kept for logging, so a tree with millions of unreadable files
+/// cannot grow memory without bound.
+const MAX_SKIPPED_NAMES: usize = 100;
 
 #[derive(Debug, Default)]
-struct TreeScan {
+struct TreeWalkStats {
     signature: Signature,
-    entries: Vec<TreeEntry>,
     skipped_symlinks: u64,
     skipped_unreadable: Vec<PathBuf>,
+    skipped_unreadable_total: u64,
     excluded_own: Vec<PathBuf>,
 }
 
-impl Default for Signature {
-    fn default() -> Self {
-        Signature {
-            file_count: 0,
-            total_size: 0,
-            newest_mtime: None,
-            dir_count: 0,
+impl TreeWalkStats {
+    fn note_unreadable(&mut self, path: PathBuf) {
+        self.skipped_unreadable_total += 1;
+        if self.skipped_unreadable.len() < MAX_SKIPPED_NAMES {
+            self.skipped_unreadable.push(path);
         }
     }
 }
 
-/// Recursive tree scan for folder backup. Symlinks/junctions are
-/// never followed (counted as skipped), unreadable entries are
-/// skipped and named, and the program's own log/config/exe are
-/// excluded wherever they appear inside the tree.
-fn scan_tree(root: &Path, own: &[PathBuf]) -> io::Result<TreeScan> {
+/// Streaming tree walk for folder backup and signature scans
+/// (memory audit, 0.5): entries are visited one directory at a
+/// time (only that directory's names are collected and sorted,
+/// bounded by the widest directory) and handed to `visit`
+/// immediately — no full file list is ever retained, however
+/// large the tree. Symlinks/junctions are never followed
+/// (counted as skipped), unreadable entries are skipped and
+/// named (capped list, exact total), and the program's own
+/// log/config/exe are excluded wherever they appear.
+fn walk_tree(
+    root: &Path,
+    own: &[PathBuf],
+    visit: &mut dyn FnMut(&Path, &str, bool) -> io::Result<()>,
+) -> io::Result<TreeWalkStats> {
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Folder".to_string());
-    let mut scan = TreeScan::default();
-    scan.entries.push(TreeEntry {
-        absolute: root.to_path_buf(),
-        zip_name: format!("{}/", root_name),
-        is_dir: true,
-    });
-    scan.signature.dir_count = 1;
+    let mut stats = TreeWalkStats::default();
+    stats.signature.dir_count = 1;
+    visit(root, &format!("{}/", root_name), true)?;
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), root_name)];
     while let Some((dir, rel)) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
+        let read = match fs::read_dir(&dir) {
+            Ok(read) => read,
             Err(_) => {
-                scan.skipped_unreadable.push(dir);
+                stats.note_unreadable(dir);
                 continue;
             }
         };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            };
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        for entry in read {
+            match entry {
+                Ok(entry) => children.push((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                )),
+                Err(_) => stats.skipped_unreadable_total += 1,
+            }
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        for (name, path) in children {
             let child_rel = format!("{}/{}", rel, name);
             let meta = match fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(_) => {
-                    scan.skipped_unreadable.push(path);
+                    stats.note_unreadable(path);
                     continue;
                 }
             };
             if meta.file_type().is_symlink() {
-                scan.skipped_symlinks += 1;
+                stats.skipped_symlinks += 1;
                 continue;
             }
             if meta.is_dir() {
-                scan.signature.dir_count += 1;
-                scan.entries.push(TreeEntry {
-                    absolute: path.clone(),
-                    zip_name: format!("{}/", child_rel),
-                    is_dir: true,
-                });
-                stack.push((path, child_rel));
+                stats.signature.dir_count += 1;
+                visit(&path, &format!("{}/", child_rel), true)?;
+                subdirs.push((path, child_rel));
             } else if meta.is_file() {
                 if is_own_file(&path, own) {
-                    scan.excluded_own.push(path);
+                    stats.excluded_own.push(path);
                     continue;
                 }
-                scan.signature.file_count += 1;
-                scan.signature.total_size += meta.len();
+                stats.signature.file_count += 1;
+                stats.signature.total_size += meta.len();
                 if let Ok(mtime) = meta.modified() {
-                    scan.signature.newest_mtime = Some(
-                        scan.signature
+                    stats.signature.newest_mtime = Some(
+                        stats
+                            .signature
                             .newest_mtime
                             .map(|current| current.max(mtime))
                             .unwrap_or(mtime),
                     );
                 }
-                scan.entries.push(TreeEntry {
-                    absolute: path,
-                    zip_name: child_rel,
-                    is_dir: false,
-                });
+                visit(&path, &child_rel, false)?;
             }
         }
+        // Depth-first, deterministic order within each directory.
+        for subdir in subdirs.into_iter().rev() {
+            stack.push(subdir);
+        }
     }
-    scan.entries.sort_by(|a, b| a.zip_name.cmp(&b.zip_name));
-    Ok(scan)
+    Ok(stats)
+}
+
+/// Aggregate-only tree signature: file count + total size +
+/// newest mtime, retaining no per-file data (memory audit, 0.5).
+fn scan_tree_signature(root: &Path, own: &[PathBuf]) -> io::Result<Signature> {
+    Ok(walk_tree(root, own, &mut |_, _, _| Ok(()))?.signature)
 }
 
 fn derived_own_files() -> Vec<PathBuf> {
@@ -1425,7 +1457,7 @@ fn derived_own_files() -> Vec<PathBuf> {
 fn signature(path: &Path) -> io::Result<Signature> {
     let meta = fs::metadata(path)?;
     if meta.is_dir() {
-        return Ok(scan_tree(path, &derived_own_files())?.signature);
+        return scan_tree_signature(path, &derived_own_files());
     }
     Ok(Signature {
         file_count: 1,
@@ -1577,6 +1609,7 @@ struct ZipOutcome {
     hash: String,
     skipped_symlinks: u64,
     skipped_unreadable: Vec<PathBuf>,
+    skipped_unreadable_total: u64,
     excluded_own: Vec<PathBuf>,
 }
 
@@ -1592,49 +1625,65 @@ fn finish_zip(zip_path: &Path, mut outcome: ZipOutcome) -> io::Result<ZipOutcome
 /// unreadable/locked files skipped and named (the rest still
 /// backs up), own log/config/exe excluded.
 fn write_zip_folder(root: &Path, zip_path: &Path, own: &[PathBuf]) -> io::Result<ZipOutcome> {
-    let scan = scan_tree(root, own)?;
     let output = File::create(zip_path)?;
     let mut writer = zip::ZipWriter::new(output);
-    let mut outcome = ZipOutcome {
-        skipped_symlinks: scan.skipped_symlinks,
-        skipped_unreadable: scan.skipped_unreadable,
-        excluded_own: scan.excluded_own,
-        ..Default::default()
-    };
-    for entry in &scan.entries {
-        if entry.is_dir {
+    let mut open_skipped: Vec<PathBuf> = Vec::new();
+    let mut open_skipped_total: u64 = 0;
+    // Entries stream into the ZIP as the walk visits them; no
+    // full file list is retained (memory audit, 0.5).
+    let stats = walk_tree(root, own, &mut |path, zip_name, is_dir| {
+        if is_dir {
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Stored);
             writer
-                .add_directory(&entry.zip_name, options)
+                .add_directory(zip_name, options)
                 .map_err(io::Error::other)?;
-            continue;
+            return Ok(());
         }
-        let mut input = match File::open(&entry.absolute) {
+        let mut input = match File::open(path) {
             Ok(input) => input,
             Err(_) => {
-                outcome.skipped_unreadable.push(entry.absolute.clone());
-                continue;
+                open_skipped_total += 1;
+                if open_skipped.len() < MAX_SKIPPED_NAMES {
+                    open_skipped.push(path.to_path_buf());
+                }
+                return Ok(());
             }
         };
         let options = zip::write::SimpleFileOptions::default()
-            .compression_method(compression_method_for(&entry.absolute))
+            .compression_method(compression_method_for(path))
             .large_file(true);
         writer
-            .start_file(&entry.zip_name, options)
+            .start_file(zip_name, options)
             .map_err(io::Error::other)?;
-        if copy_streaming(&mut input, &mut writer, 0).is_err() {
+        copy_streaming(&mut input, &mut writer, 0).map_err(|_| {
             // A file that becomes unreadable mid-copy cannot be
             // removed from the ZIP stream; fail this attempt so
             // the caller retries instead of shipping a torn entry.
-            return Err(io::Error::other(format!(
+            io::Error::other(format!(
                 "failed reading {} while zipping folder",
-                entry.absolute.display()
-            )));
+                path.display()
+            ))
+        })?;
+        Ok(())
+    })?;
+    writer.finish().map_err(io::Error::other)?;
+    let mut skipped_unreadable = stats.skipped_unreadable;
+    for path in open_skipped {
+        if skipped_unreadable.len() < MAX_SKIPPED_NAMES {
+            skipped_unreadable.push(path);
         }
     }
-    writer.finish().map_err(io::Error::other)?;
-    finish_zip(zip_path, outcome)
+    finish_zip(
+        zip_path,
+        ZipOutcome {
+            skipped_symlinks: stats.skipped_symlinks,
+            skipped_unreadable,
+            skipped_unreadable_total: stats.skipped_unreadable_total + open_skipped_total,
+            excluded_own: stats.excluded_own,
+            ..Default::default()
+        },
+    )
 }
 
 fn write_zip(source: &Path, zip_path: &Path) -> io::Result<ZipOutcome> {
@@ -1826,11 +1875,18 @@ fn sync_one_file_inner(
                         skipped.display()
                     ));
                 }
-                if !outcome.skipped_unreadable.is_empty() {
+                if outcome.skipped_unreadable_total > 0 {
                     logger.log(&format!(
-                        "[{}] Folder backup continues without {} unreadable file(s).",
+                        "[{}] Folder backup continues without {} unreadable file(s){}.",
                         label,
-                        outcome.skipped_unreadable.len()
+                        outcome.skipped_unreadable_total,
+                        if outcome.skipped_unreadable_total
+                            > outcome.skipped_unreadable.len() as u64
+                        {
+                            format!(" (first {} named above)", outcome.skipped_unreadable.len())
+                        } else {
+                            String::new()
+                        }
                     ));
                 }
                 for excluded in &outcome.excluded_own {
@@ -6293,6 +6349,35 @@ mod tests {
             .filter(|p| p.extension().map(|e| e == "zip").unwrap_or(false))
             .collect();
         assert_eq!(zips.len(), 1, "added pair synced without restart");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn large_folder_signature_and_zip_streaming() {
+        // Memory audit (0.5): 10,000 small files. The signature
+        // scan retains only aggregates (count/size/newest mtime)
+        // and the folder ZIP streams entries as visited; neither
+        // retains a full file list.
+        let root = temp_root("large-folder");
+        let src = root.join("BigTree");
+        for dir in 0..100 {
+            let sub = src.join(format!("dir{:03}", dir));
+            fs::create_dir_all(&sub).unwrap();
+            for file in 0..100 {
+                fs::write(sub.join(format!("f{:03}.txt", file)), b"x").unwrap();
+            }
+        }
+        let sig = scan_tree_signature(&src, &[]).unwrap();
+        assert_eq!(sig.file_count, 10_000);
+        assert_eq!(sig.total_size, 10_000);
+        assert_eq!(sig.dir_count, 101);
+        assert!(sig.newest_mtime.is_some());
+        let zip_path = root.join("big.zip");
+        let outcome = write_zip_folder(&src, &zip_path, &[]).unwrap();
+        assert_eq!(outcome.skipped_unreadable_total, 0);
+        let file = File::open(&zip_path).unwrap();
+        let archive = zip::ZipArchive::new(file).unwrap();
+        assert_eq!(archive.len(), 10_101);
         let _ = fs::remove_dir_all(&root);
     }
 }
