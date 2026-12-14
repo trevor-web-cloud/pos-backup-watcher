@@ -35,6 +35,185 @@ struct Pair {
     nas_folder: PathBuf,
 }
 
+/// Settings-window / picker-dialog language (0.3). Console and
+/// log output stay in English so log parsing is stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Lang {
+    #[default]
+    ZhTw,
+    En,
+    De,
+}
+
+impl Lang {
+    fn parse(value: &str) -> Option<Lang> {
+        match value.trim() {
+            "zh-TW" | "zh-tw" | "zh" => Some(Lang::ZhTw),
+            "en" | "en-US" | "en-GB" => Some(Lang::En),
+            "de" | "de-DE" => Some(Lang::De),
+            _ => None,
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Lang::ZhTw => "zh-TW",
+            Lang::En => "en",
+            Lang::De => "de",
+        }
+    }
+}
+
+/// Every localized UI string key; completeness across the three
+/// languages is unit-tested.
+#[allow(dead_code)]
+const UI_KEYS: &[&str] = &[
+    "title", "status_querying", "status_installed_cmd", "status_installed",
+    "status_not_installed", "btn_install", "btn_uninstall", "btn_verify",
+    "btn_reselect", "btn_add", "btn_open_log", "btn_close", "result_initial",
+    "installing", "install_ok", "install_fail", "removing", "remove_ok",
+    "remove_fail", "verifying", "verify_ok", "verify_fail", "reselect_saved",
+    "save_fail", "reselect_cancelled", "add_none", "add_skipped", "add_ok",
+    "add_added", "add_cancelled", "add_save_fail", "open_log_ok",
+    "open_log_fail", "lang_switched", "picker_files", "picker_add_files",
+    "picker_folder_for", "own_skipped", "reselect_none_valid",
+    "btn_add_folder", "picker_folders", "nested_skipped",
+];
+
+/// Localized settings-window / picker string. Templates use {}
+/// placeholders filled by the caller.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ui_text(lang: Lang, key: &str) -> &'static str {
+    match (key, lang) {
+        ("title", Lang::ZhTw) => "POS 備份監控設定 {}",
+        ("title", Lang::En) => "POS Backup Watcher Settings {}",
+        ("title", Lang::De) => "POS Backup Watcher Einstellungen {}",
+        ("status_querying", Lang::ZhTw) => "開機自動啟動狀態查詢中…",
+        ("status_querying", Lang::En) => "Checking autostart status…",
+        ("status_querying", Lang::De) => "Autostart-Status wird geprüft…",
+        ("status_installed_cmd", Lang::ZhTw) => "開機自動啟動：已安裝\r\n排程工作：{}\r\n執行檔：{} --background",
+        ("status_installed_cmd", Lang::En) => "Autostart at logon: installed\r\nScheduled task: {}\r\nExecutable: {} --background",
+        ("status_installed_cmd", Lang::De) => "Autostart bei Anmeldung: installiert\r\nGeplante Aufgabe: {}\r\nProgramm: {} --background",
+        ("status_installed", Lang::ZhTw) => "開機自動啟動：已安裝\r\n排程工作：{}",
+        ("status_installed", Lang::En) => "Autostart at logon: installed\r\nScheduled task: {}",
+        ("status_installed", Lang::De) => "Autostart bei Anmeldung: installiert\r\nGeplante Aufgabe: {}",
+        ("status_not_installed", Lang::ZhTw) => "開機自動啟動：未安裝\r\n排程工作：{}（尚不存在）",
+        ("status_not_installed", Lang::En) => "Autostart at logon: not installed\r\nScheduled task: {} (does not exist yet)",
+        ("status_not_installed", Lang::De) => "Autostart bei Anmeldung: nicht installiert\r\nGeplante Aufgabe: {} (existiert noch nicht)",
+        ("btn_install", Lang::ZhTw) => "安裝開機自動啟動",
+        ("btn_install", Lang::En) => "Install autostart at logon",
+        ("btn_install", Lang::De) => "Autostart bei Anmeldung installieren",
+        ("btn_uninstall", Lang::ZhTw) => "移除自動啟動",
+        ("btn_uninstall", Lang::En) => "Remove autostart",
+        ("btn_uninstall", Lang::De) => "Autostart entfernen",
+        ("btn_verify", Lang::ZhTw) => "測試排程",
+        ("btn_verify", Lang::En) => "Test schedule",
+        ("btn_verify", Lang::De) => "Zeitplan testen",
+        ("btn_reselect", Lang::ZhTw) => "重新選擇備份檔與資料夾",
+        ("btn_reselect", Lang::En) => "Re-select backup files and folders",
+        ("btn_reselect", Lang::De) => "Sicherungsdateien und Ordner neu auswählen",
+        ("btn_add", Lang::ZhTw) => "新增一組備份檔與資料夾",
+        ("btn_add", Lang::En) => "Add a backup file and folder",
+        ("btn_add", Lang::De) => "Sicherungsdatei und Ordner hinzufügen",
+        ("btn_open_log", Lang::ZhTw) => "開啟 log 資料夾",
+        ("btn_open_log", Lang::En) => "Open log folder",
+        ("btn_open_log", Lang::De) => "Log-Ordner öffnen",
+        ("btn_close", Lang::ZhTw) => "關閉",
+        ("btn_close", Lang::En) => "Close",
+        ("btn_close", Lang::De) => "Schließen",
+        ("result_initial", Lang::ZhTw) => "按「安裝開機自動啟動」後，登入 Windows 即自動常駐監控備份。\r\n按「測試排程」可立即驗證排程定義並試跑一次。\r\n不同資料夾的檔案可用「新增一組備份檔與資料夾」逐組加入，不會覆蓋既有設定。",
+        ("result_initial", Lang::En) => "After installing autostart, backup monitoring runs resident from Windows logon.\r\nUse \"Test schedule\" to verify the task definition and test-run it once.\r\nFiles in different folders can be added group by group with \"Add a backup file and folder\" without replacing existing settings.",
+        ("result_initial", Lang::De) => "Nach der Autostart-Installation läuft die Sicherungsüberwachung ab der Windows-Anmeldung resident.\r\nMit \"Zeitplan testen\" wird die Aufgabe geprüft und einmal testweise ausgeführt.\r\nDateien in verschiedenen Ordnern können mit \"Sicherungsdatei und Ordner hinzufügen\" gruppenweise ergänzt werden, ohne vorhandene Einstellungen zu ersetzen.",
+        ("installing", Lang::ZhTw) => "安裝中…",
+        ("installing", Lang::En) => "Installing…",
+        ("installing", Lang::De) => "Installation läuft…",
+        ("install_ok", Lang::ZhTw) => "安裝完成：下次登入 Windows 時，備份監控會自動在背景常駐執行。\r\n建議按「測試排程」確認排程可運行。",
+        ("install_ok", Lang::En) => "Installed: at the next Windows logon, backup monitoring will run resident in the background.\r\nUse \"Test schedule\" to confirm the schedule works.",
+        ("install_ok", Lang::De) => "Installiert: Bei der nächsten Windows-Anmeldung läuft die Sicherungsüberwachung resident im Hintergrund.\r\nBitte mit \"Zeitplan testen\" prüfen.",
+        ("install_fail", Lang::ZhTw) => "安裝失敗：詳細原因已寫入 log，請開啟 log 資料夾查看。",
+        ("install_fail", Lang::En) => "Install failed: details were written to the log; open the log folder to check.",
+        ("install_fail", Lang::De) => "Installation fehlgeschlagen: Details stehen im Log; bitte Log-Ordner öffnen.",
+        ("removing", Lang::ZhTw) => "移除中…",
+        ("removing", Lang::En) => "Removing…",
+        ("removing", Lang::De) => "Entfernung läuft…",
+        ("remove_ok", Lang::ZhTw) => "已移除開機自動啟動（或原本就未安裝）。設定、log 與備份皆未更動。",
+        ("remove_ok", Lang::En) => "Autostart removed (or it was not installed). Settings, log, and backups were not changed.",
+        ("remove_ok", Lang::De) => "Autostart entfernt (oder er war nicht installiert). Einstellungen, Log und Sicherungen wurden nicht verändert.",
+        ("remove_fail", Lang::ZhTw) => "移除失敗：詳細原因已寫入 log，請開啟 log 資料夾查看。",
+        ("remove_fail", Lang::En) => "Removal failed: details were written to the log; open the log folder to check.",
+        ("remove_fail", Lang::De) => "Entfernung fehlgeschlagen: Details stehen im Log; bitte Log-Ordner öffnen.",
+        ("verifying", Lang::ZhTw) => "測試排程中：檢查排程定義並試跑一次，可能需要數十秒…",
+        ("verifying", Lang::En) => "Testing schedule: checking the task definition and test-running it once; this may take tens of seconds…",
+        ("verifying", Lang::De) => "Zeitplan wird getestet: Aufgabe wird geprüft und einmal testweise ausgeführt; das kann einige zehn Sekunden dauern…",
+        ("verify_ok", Lang::ZhTw) => "\r\n\r\n結論：排程可運行。",
+        ("verify_ok", Lang::En) => "\r\n\r\nConclusion: the schedule works.",
+        ("verify_ok", Lang::De) => "\r\n\r\nErgebnis: Der Zeitplan funktioniert.",
+        ("verify_fail", Lang::ZhTw) => "\r\n\r\n結論：排程驗證未通過，請依上方 FAIL 項目處理。",
+        ("verify_fail", Lang::En) => "\r\n\r\nConclusion: schedule verification failed; see the FAIL items above.",
+        ("verify_fail", Lang::De) => "\r\n\r\nErgebnis: Zeitplanprüfung fehlgeschlagen; siehe FAIL-Punkte oben.",
+        ("reselect_saved", Lang::ZhTw) => "設定已儲存。若監控程式正在背景常駐，新設定於下次啟動（重新登入或重跑排程）時生效。",
+        ("reselect_saved", Lang::En) => "Settings saved. If the watcher is resident in the background, the new settings take effect at its next start (sign in again or re-run the task).",
+        ("reselect_saved", Lang::De) => "Einstellungen gespeichert. Läuft die Überwachung resident im Hintergrund, gelten die neuen Einstellungen ab dem nächsten Start (erneut anmelden oder Aufgabe erneut ausführen).",
+        ("save_fail", Lang::ZhTw) => "設定儲存失敗，詳細原因已寫入 log。",
+        ("save_fail", Lang::En) => "Failed to save settings; details were written to the log.",
+        ("save_fail", Lang::De) => "Einstellungen konnten nicht gespeichert werden; Details stehen im Log.",
+        ("reselect_cancelled", Lang::ZhTw) => "已取消重新選擇，設定未更動。",
+        ("reselect_cancelled", Lang::En) => "Re-selection cancelled; settings unchanged.",
+        ("reselect_cancelled", Lang::De) => "Neuauswahl abgebrochen; Einstellungen unverändert.",
+        ("reselect_none_valid", Lang::ZhTw) => "未儲存：所選檔案皆不可監控，設定未更動。",
+        ("reselect_none_valid", Lang::En) => "Not saved: none of the selected files can be monitored; settings unchanged.",
+        ("reselect_none_valid", Lang::De) => "Nicht gespeichert: Keine der ausgewählten Dateien kann überwacht werden; Einstellungen unverändert.",
+        ("add_none", Lang::ZhTw) => "未新增任何一組，設定未更動。",
+        ("add_none", Lang::En) => "Nothing added; settings unchanged.",
+        ("add_none", Lang::De) => "Nichts hinzugefügt; Einstellungen unverändert.",
+        ("add_skipped", Lang::ZhTw) => "已略過（已設定）：{}",
+        ("add_skipped", Lang::En) => "Skipped (already configured): {}",
+        ("add_skipped", Lang::De) => "Übersprungen (bereits konfiguriert): {}",
+        ("add_ok", Lang::ZhTw) => "已新增 {} 組備份檔與資料夾，設定已儲存。若監控程式正在背景常駐，新設定於下次啟動（重新登入或重跑排程）時生效。",
+        ("add_ok", Lang::En) => "Added {} backup file/folder pair(s); settings saved. If the watcher is resident in the background, the new settings take effect at its next start (sign in again or re-run the task).",
+        ("add_ok", Lang::De) => "{} Sicherungsdatei/Ordner-Paar(e) hinzugefügt; Einstellungen gespeichert. Läuft die Überwachung resident im Hintergrund, gelten die neuen Einstellungen ab dem nächsten Start (erneut anmelden oder Aufgabe erneut ausführen).",
+        ("add_added", Lang::ZhTw) => "新增：{} -> {}",
+        ("add_added", Lang::En) => "Added: {} -> {}",
+        ("add_added", Lang::De) => "Hinzugefügt: {} -> {}",
+        ("add_cancelled", Lang::ZhTw) => "已取消新增，設定未更動。",
+        ("add_cancelled", Lang::En) => "Add cancelled; settings unchanged.",
+        ("add_cancelled", Lang::De) => "Hinzufügen abgebrochen; Einstellungen unverändert.",
+        ("add_save_fail", Lang::ZhTw) => "設定儲存失敗，原設定未更動，詳細原因已寫入 log。",
+        ("add_save_fail", Lang::En) => "Failed to save settings; original settings unchanged. Details were written to the log.",
+        ("add_save_fail", Lang::De) => "Einstellungen konnten nicht gespeichert werden; ursprüngliche Einstellungen unverändert. Details stehen im Log.",
+        ("open_log_ok", Lang::ZhTw) => "已開啟 log 資料夾。",
+        ("open_log_ok", Lang::En) => "Log folder opened.",
+        ("open_log_ok", Lang::De) => "Log-Ordner geöffnet.",
+        ("open_log_fail", Lang::ZhTw) => "開啟 log 資料夾失敗，詳細原因已寫入 log。",
+        ("open_log_fail", Lang::En) => "Failed to open the log folder; details were written to the log.",
+        ("open_log_fail", Lang::De) => "Log-Ordner konnte nicht geöffnet werden; Details stehen im Log.",
+        ("lang_switched", Lang::ZhTw) => "語言已切換為繁體中文，設定已儲存。",
+        ("lang_switched", Lang::En) => "Language switched to English; settings saved.",
+        ("lang_switched", Lang::De) => "Sprache auf Deutsch umgestellt; Einstellungen gespeichert.",
+        ("picker_files", Lang::ZhTw) => "選擇備份檔（任何檔案類型，Ctrl/Shift 點選多個）",
+        ("picker_files", Lang::En) => "Select backup file(s), any file type - Ctrl/Shift click for multiple",
+        ("picker_files", Lang::De) => "Sicherungsdatei(en) auswählen, beliebiger Dateityp - Strg/Umschalt-Klick für mehrere",
+        ("picker_add_files", Lang::ZhTw) => "選擇要新增的備份檔（任何檔案類型，Ctrl/Shift 點選多個）",
+        ("picker_add_files", Lang::En) => "Select additional backup file(s) to add, any file type - Ctrl/Shift click for multiple",
+        ("picker_add_files", Lang::De) => "Weitere Sicherungsdatei(en) zum Hinzufügen auswählen, beliebiger Dateityp - Strg/Umschalt-Klick für mehrere",
+        ("picker_folder_for", Lang::ZhTw) => "選擇 {} 的 NAS 資料夾",
+        ("picker_folder_for", Lang::En) => "Select the NAS folder for {}",
+        ("picker_folder_for", Lang::De) => "NAS-Ordner für {} auswählen",
+        ("own_skipped", Lang::ZhTw) => "已略過（不可監控本程式自己的 log／設定檔／執行檔，會造成備份迴圈）：{}",
+        ("own_skipped", Lang::En) => "Skipped (the program's own log/config/executable cannot be monitored; it would cause a backup loop): {}",
+        ("own_skipped", Lang::De) => "Übersprungen (eigenes Log/Konfiguration/Programm kann nicht überwacht werden; das würde eine Sicherungsschleife verursachen): {}",
+        ("btn_add_folder", Lang::ZhTw) => "新增資料夾備份",
+        ("btn_add_folder", Lang::En) => "Add a folder backup",
+        ("btn_add_folder", Lang::De) => "Ordnersicherung hinzufügen",
+        ("picker_folders", Lang::ZhTw) => "選擇要備份的資料夾（可多選）",
+        ("picker_folders", Lang::En) => "Select folder(s) to back up",
+        ("picker_folders", Lang::De) => "Zu sichernde Ordner auswählen",
+        ("nested_skipped", Lang::ZhTw) => "已略過（目的地不可在來源資料夾內、來源也不可在目的地內，會備份到自己的輸出）：{} -> {}",
+        ("nested_skipped", Lang::En) => "Skipped (destination must not be inside the source folder, nor the source inside the destination; it would back up its own output): {} -> {}",
+        ("nested_skipped", Lang::De) => "Übersprungen (Ziel darf nicht im Quellordner liegen und Quelle nicht im Ziel; sonst würde die eigene Ausgabe gesichert): {} -> {}",
+        _ => "",
+    }
+}
+
 /// Configuration is a list of independent (source file, its own
 /// destination folder) pairs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +237,8 @@ struct Config {
     /// Re-read the ZIP from the NAS to verify its hash (doubles
     /// read traffic). Default false: size check only.
     verify_nas_hash: bool,
+    /// Settings-window / picker language. Default zh-TW.
+    language: Lang,
 }
 
 /// Parse the config file. Preferred format is one section per pair:
@@ -93,6 +274,7 @@ fn parse_config(text: &str) -> (Config, Vec<String>) {
     let mut log_rotate_bytes: Option<u64> = None;
     let mut max_bandwidth_mbps: u64 = 0;
     let mut verify_nas_hash: bool = false;
+    let mut language: Lang = Lang::ZhTw;
 
     fn flush_section(
         section: &Option<String>,
@@ -216,6 +398,13 @@ fn parse_config(text: &str) -> (Config, Vec<String>) {
                 "false" | "0" | "no" => verify_nas_hash = false,
                 _ => errors.push(format!("Invalid VerifyNasHash value: {}", value)),
             },
+            "Language" => match Lang::parse(value) {
+                Some(parsed) => language = parsed,
+                None => errors.push(format!(
+                    "Invalid Language value: {} (using zh-TW)",
+                    value
+                )),
+            },
             _ => {}
         }
     }
@@ -266,6 +455,7 @@ fn parse_config(text: &str) -> (Config, Vec<String>) {
             },
             max_bandwidth_mbps,
             verify_nas_hash,
+            language,
         },
         errors,
     )
@@ -295,8 +485,10 @@ fn format_config(config: &Config) -> String {
         out.push_str(&format!("LogRotateBytes={}\n", config.log_rotate_bytes));
     }
     out.push_str(&format!(
-        "MaxBandwidthMbps={}\nVerifyNasHash={}\n\n",
-        config.max_bandwidth_mbps, config.verify_nas_hash
+        "MaxBandwidthMbps={}\nVerifyNasHash={}\nLanguage={}\n\n",
+        config.max_bandwidth_mbps,
+        config.verify_nas_hash,
+        config.language.as_str()
     ));
     for (pair, prefix) in config.pairs.iter().zip(prefixes.iter()) {
         out.push_str(&format!(
@@ -320,6 +512,7 @@ fn default_config() -> Config {
         log_rotate_bytes: LOG_MAX_BYTES,
         max_bandwidth_mbps: 0,
         verify_nas_hash: false,
+        language: Lang::ZhTw,
     }
 }
 
@@ -338,12 +531,47 @@ fn source_path_key(path: &Path) -> String {
     }
 }
 
+/// Normalised comparison key for the self-monitoring guard:
+/// canonicalised where possible (resolving mapped drives / UNC
+/// aliases), extended-length prefixes stripped, separators
+/// unified, case-insensitive.
+fn normalized_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    let mut text = resolved.to_string_lossy().replace('\\', "/");
+    if let Some(rest) = text.strip_prefix("//?/UNC/") {
+        text = format!("//{}", rest);
+    } else if let Some(rest) = text.strip_prefix("//?/") {
+        text = rest.to_string();
+    }
+    text.trim_end_matches('/').to_lowercase()
+}
+
+/// The program's own files, which must never be monitored:
+/// syncing the log writes the log, which changes the log, which
+/// re-syncs forever (feedback loop seen on a real device).
+fn own_files(dir: &Path, config_path: &Path) -> Vec<PathBuf> {
+    let mut files = vec![dir.join(LOG_FILE_NAME), config_path.to_path_buf()];
+    if let Ok(exe) = std::env::current_exe() {
+        files.push(exe);
+    }
+    files
+}
+
+fn is_own_file(path: &Path, own: &[PathBuf]) -> bool {
+    let key = normalized_path_key(path);
+    own.iter().any(|own_path| normalized_path_key(own_path) == key)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 struct AppendOutcome {
     config: Config,
     added: Vec<Pair>,
     skipped_duplicates: Vec<PathBuf>,
+    skipped_own: Vec<PathBuf>,
+    skipped_nested: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Append new pairs to the existing configuration (append mode,
@@ -379,6 +607,8 @@ fn append_pairs(existing: Option<&Config>, new_pairs: Vec<Pair>) -> AppendOutcom
         config,
         added,
         skipped_duplicates,
+        skipped_own: Vec::new(),
+        skipped_nested: Vec::new(),
     }
 }
 
@@ -450,7 +680,17 @@ fn assign_prefixes(source_files: &[PathBuf]) -> Vec<String> {
     let mut used: Vec<String> = Vec::new();
     let mut prefixes: Vec<String> = Vec::new();
     for source in source_files {
-        let stem = file_stem_str(source);
+        // Folder sources keep their full folder name as prefix;
+        // file sources use the stem.
+        let stem = if source.is_dir() {
+            source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| file_stem_str(source))
+        } else {
+            file_stem_str(source)
+        };
         let mut candidate = stem.clone();
         let mut n = 2;
         while used.contains(&candidate) {
@@ -704,7 +944,7 @@ impl Logger {
         // Compress (streamed) and verify before touching the
         // original log: zip exists, non-zero, one entry with the
         // original name and size.
-        let verified = write_zip(&self.log_file, &zip_path).and_then(|(_size, _hash)| {
+        let verified = write_zip(&self.log_file, &zip_path).and_then(|_outcome| {
             let zip_size = fs::metadata(&zip_path)?.len();
             if zip_size == 0 {
                 return Err(io::Error::other("rotated log zip is empty"));
@@ -795,11 +1035,161 @@ impl Logger {
     }
 }
 
-type Signature = (u64, SystemTime);
+/// Change-detection signature for a file or a folder tree:
+/// file count + total size + newest mtime (+ directory count).
+/// Metadata only, never file contents, so polling a folder on
+/// SMB stays cheap; a same-size same-mtime content rewrite is
+/// the accepted blind spot (documented in README).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Signature {
+    file_count: u64,
+    total_size: u64,
+    newest_mtime: Option<SystemTime>,
+    dir_count: u64,
+}
+
+#[derive(Debug, Clone)]
+struct TreeEntry {
+    absolute: PathBuf,
+    /// Path inside the ZIP, '/'-separated, top folder as root.
+    zip_name: String,
+    is_dir: bool,
+}
+
+#[derive(Debug, Default)]
+struct TreeScan {
+    signature: Signature,
+    entries: Vec<TreeEntry>,
+    skipped_symlinks: u64,
+    skipped_unreadable: Vec<PathBuf>,
+    excluded_own: Vec<PathBuf>,
+}
+
+impl Default for Signature {
+    fn default() -> Self {
+        Signature {
+            file_count: 0,
+            total_size: 0,
+            newest_mtime: None,
+            dir_count: 0,
+        }
+    }
+}
+
+/// Recursive tree scan for folder backup. Symlinks/junctions are
+/// never followed (counted as skipped), unreadable entries are
+/// skipped and named, and the program's own log/config/exe are
+/// excluded wherever they appear inside the tree.
+fn scan_tree(root: &Path, own: &[PathBuf]) -> io::Result<TreeScan> {
+    let root_name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Folder".to_string());
+    let mut scan = TreeScan::default();
+    scan.entries.push(TreeEntry {
+        absolute: root.to_path_buf(),
+        zip_name: format!("{}/", root_name),
+        is_dir: true,
+    });
+    scan.signature.dir_count = 1;
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), root_name)];
+    while let Some((dir, rel)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                scan.skipped_unreadable.push(dir);
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let child_rel = format!("{}/{}", rel, name);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    scan.skipped_unreadable.push(path);
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                scan.skipped_symlinks += 1;
+                continue;
+            }
+            if meta.is_dir() {
+                scan.signature.dir_count += 1;
+                scan.entries.push(TreeEntry {
+                    absolute: path.clone(),
+                    zip_name: format!("{}/", child_rel),
+                    is_dir: true,
+                });
+                stack.push((path, child_rel));
+            } else if meta.is_file() {
+                if is_own_file(&path, own) {
+                    scan.excluded_own.push(path);
+                    continue;
+                }
+                scan.signature.file_count += 1;
+                scan.signature.total_size += meta.len();
+                if let Ok(mtime) = meta.modified() {
+                    scan.signature.newest_mtime = Some(
+                        scan.signature
+                            .newest_mtime
+                            .map(|current| current.max(mtime))
+                            .unwrap_or(mtime),
+                    );
+                }
+                scan.entries.push(TreeEntry {
+                    absolute: path,
+                    zip_name: child_rel,
+                    is_dir: false,
+                });
+            }
+        }
+    }
+    scan.entries.sort_by(|a, b| a.zip_name.cmp(&b.zip_name));
+    Ok(scan)
+}
+
+fn derived_own_files() -> Vec<PathBuf> {
+    let dir = exe_dir();
+    own_files(&dir, &dir.join(CONFIG_FILE_NAME))
+}
 
 fn signature(path: &Path) -> io::Result<Signature> {
     let meta = fs::metadata(path)?;
-    Ok((meta.len(), meta.modified()?))
+    if meta.is_dir() {
+        return Ok(scan_tree(path, &derived_own_files())?.signature);
+    }
+    Ok(Signature {
+        file_count: 1,
+        total_size: meta.len(),
+        newest_mtime: meta.modified().ok(),
+        dir_count: 0,
+    })
+}
+
+/// True if `child` equals or sits inside `parent` (normalised,
+/// case-insensitive comparison).
+fn path_contains(parent: &Path, child: &Path) -> bool {
+    let parent_key = normalized_path_key(parent);
+    let child_key = normalized_path_key(child);
+    child_key == parent_key
+        || child_key
+            .strip_prefix(&parent_key)
+            .map(|rest| rest.starts_with('/'))
+            .unwrap_or(false)
+}
+
+/// A pair is invalid if the destination sits inside the source
+/// tree or the source sits inside the destination: the backup
+/// would contain (or be deleted as) its own output.
+fn pair_nesting_invalid(source: &Path, destination: &Path) -> bool {
+    path_contains(source, destination) || path_contains(destination, source)
 }
 
 /// Wait until size + mtime are unchanged for QUIET_SECONDS.
@@ -814,7 +1204,7 @@ fn wait_stable(logger: &Logger, path: &Path, label: &str) -> bool {
             Ok(sig) => sig,
             Err(_) => {
                 logger.log(&format!(
-                    "[{}] Source file temporarily missing, waiting: {}",
+                    "[{}] Source temporarily missing, waiting: {}",
                     label,
                     path.display()
                 ));
@@ -825,7 +1215,7 @@ fn wait_stable(logger: &Logger, path: &Path, label: &str) -> bool {
         std::thread::sleep(Duration::from_secs(QUIET_SECONDS));
         match signature(path) {
             Ok(after) if after == before => return true,
-            Ok(_) => logger.log(&format!("[{}] File is still changing, waiting for it to settle...", label)),
+            Ok(_) => logger.log(&format!("[{}] Source is still changing, waiting for it to settle...", label)),
             Err(_) => continue,
         }
     }
@@ -919,7 +1309,76 @@ fn compression_method_for(source: &Path) -> zip::CompressionMethod {
     }
 }
 
-fn write_zip(source: &Path, zip_path: &Path) -> io::Result<(u64, String)> {
+#[derive(Debug, Default)]
+struct ZipOutcome {
+    size: u64,
+    hash: String,
+    skipped_symlinks: u64,
+    skipped_unreadable: Vec<PathBuf>,
+    excluded_own: Vec<PathBuf>,
+}
+
+fn finish_zip(zip_path: &Path, mut outcome: ZipOutcome) -> io::Result<ZipOutcome> {
+    outcome.size = fs::metadata(zip_path)?.len();
+    outcome.hash = sha256_file(zip_path)?;
+    Ok(outcome)
+}
+
+/// Stream a whole folder tree into a ZIP: relative paths with
+/// the top folder as root entry, empty subfolders preserved,
+/// Stored/Deflate chosen per file extension, symlinks skipped,
+/// unreadable/locked files skipped and named (the rest still
+/// backs up), own log/config/exe excluded.
+fn write_zip_folder(root: &Path, zip_path: &Path, own: &[PathBuf]) -> io::Result<ZipOutcome> {
+    let scan = scan_tree(root, own)?;
+    let output = File::create(zip_path)?;
+    let mut writer = zip::ZipWriter::new(output);
+    let mut outcome = ZipOutcome {
+        skipped_symlinks: scan.skipped_symlinks,
+        skipped_unreadable: scan.skipped_unreadable,
+        excluded_own: scan.excluded_own,
+        ..Default::default()
+    };
+    for entry in &scan.entries {
+        if entry.is_dir {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer
+                .add_directory(&entry.zip_name, options)
+                .map_err(io::Error::other)?;
+            continue;
+        }
+        let mut input = match File::open(&entry.absolute) {
+            Ok(input) => input,
+            Err(_) => {
+                outcome.skipped_unreadable.push(entry.absolute.clone());
+                continue;
+            }
+        };
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(compression_method_for(&entry.absolute))
+            .large_file(true);
+        writer
+            .start_file(&entry.zip_name, options)
+            .map_err(io::Error::other)?;
+        if copy_streaming(&mut input, &mut writer, 0).is_err() {
+            // A file that becomes unreadable mid-copy cannot be
+            // removed from the ZIP stream; fail this attempt so
+            // the caller retries instead of shipping a torn entry.
+            return Err(io::Error::other(format!(
+                "failed reading {} while zipping folder",
+                entry.absolute.display()
+            )));
+        }
+    }
+    writer.finish().map_err(io::Error::other)?;
+    finish_zip(zip_path, outcome)
+}
+
+fn write_zip(source: &Path, zip_path: &Path) -> io::Result<ZipOutcome> {
+    if source.is_dir() {
+        return write_zip_folder(source, zip_path, &derived_own_files());
+    }
     let entry_name = source
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -935,11 +1394,7 @@ fn write_zip(source: &Path, zip_path: &Path) -> io::Result<(u64, String)> {
         .map_err(io::Error::other)?;
     copy_streaming(&mut input, &mut writer, 0)?;
     writer.finish().map_err(io::Error::other)?;
-    // Hash the staged local ZIP in one streaming read (local disk
-    // only; the ZIP is never re-read from the NAS by default).
-    let size = fs::metadata(zip_path)?.len();
-    let hash = sha256_file(zip_path)?;
-    Ok((size, hash))
+    finish_zip(zip_path, ZipOutcome::default())
 }
 
 fn remove_old_backups(logger: &Logger, nas_folder: &Path, prefix: &str) {
@@ -1055,16 +1510,9 @@ fn sync_one_file_inner(
         label,
         nas_folder.display()
     ));
-    if source_file.is_dir() {
+    if !source_file.is_file() && !source_file.is_dir() {
         logger.log(&format!(
-            "[{}] Source is a folder; folder backup is not supported in this version (one regular file per pair), skipping this pair.",
-            label
-        ));
-        return false;
-    }
-    if !source_file.is_file() {
-        logger.log(&format!(
-            "[{}] Source file not found, skipping.",
+            "[{}] Source not found, skipping.",
             label
         ));
         return false;
@@ -1085,29 +1533,51 @@ fn sync_one_file_inner(
     let mut local_zip: Option<(PathBuf, u64, String)> = None;
     let mut zip_name = String::new();
     for attempt in 1..=3 {
-        let meta = match fs::metadata(source_file) {
-            Ok(meta) => meta,
-            Err(e) => {
-                logger.log(&format!("[{}] Failed: {}", label, e));
-                return false;
-            }
-        };
-        let mtime: DateTime<Local> = match meta.modified() {
-            Ok(t) => t.into(),
-            Err(e) => {
-                logger.log(&format!("[{}] Failed: {}", label, e));
-                return false;
-            }
-        };
-        zip_name = zip_name_for(prefix, mtime);
         let sig_before = signature(source_file).ok();
+        // ZIP timestamp: source mtime for a file, newest file
+        // mtime in the tree for a folder, sync time if the
+        // folder is empty.
+        let mtime: DateTime<Local> = sig_before
+            .as_ref()
+            .and_then(|sig| sig.newest_mtime)
+            .map(DateTime::<Local>::from)
+            .unwrap_or_else(Local::now);
+        zip_name = zip_name_for(prefix, mtime);
         let candidate = std::env::temp_dir().join(format!(
             "pos-backup-watcher-{}-{}.zip",
             std::process::id(),
             zip_name
         ));
         match write_zip(source_file, &candidate) {
-            Ok((zip_size, zip_hash)) => {
+            Ok(outcome) => {
+                let (zip_size, zip_hash) = (outcome.size, outcome.hash.clone());
+                if outcome.skipped_symlinks > 0 {
+                    logger.log(&format!(
+                        "[{}] Skipped {} symlink(s)/junction(s) in folder tree (never followed).",
+                        label, outcome.skipped_symlinks
+                    ));
+                }
+                for skipped in &outcome.skipped_unreadable {
+                    logger.log(&format!(
+                        "[{}] Warning: skipped unreadable/locked file: {}",
+                        label,
+                        skipped.display()
+                    ));
+                }
+                if !outcome.skipped_unreadable.is_empty() {
+                    logger.log(&format!(
+                        "[{}] Folder backup continues without {} unreadable file(s).",
+                        label,
+                        outcome.skipped_unreadable.len()
+                    ));
+                }
+                for excluded in &outcome.excluded_own {
+                    logger.log(&format!(
+                        "[{}] Excluded own file from folder backup: {}",
+                        label,
+                        excluded.display()
+                    ));
+                }
                 let sig_after = signature(source_file).ok();
                 if sig_before == sig_after {
                     local_zip = Some((candidate, zip_size, zip_hash));
@@ -1219,7 +1689,7 @@ fn sync_one_file_inner(
 
     match result {
         Ok(nas_final) => {
-            let source_size = fs::metadata(source_file).map(|m| m.len()).unwrap_or(0);
+            let source_size = signature(source_file).map(|sig| sig.total_size).unwrap_or(0);
             let elapsed = started.elapsed().as_secs_f64();
             logger.log(&format!(
                 "[{}] Sync success: {} -> {} (source {} bytes, zip {} bytes, SHA-256 {}, elapsed {:.1}s)",
@@ -1251,6 +1721,15 @@ fn sync_one_file_inner(
 struct PickOutcome {
     pairs: Vec<Pair>,
     skipped_duplicates: Vec<PathBuf>,
+    skipped_own: Vec<PathBuf>,
+    skipped_nested: Vec<(PathBuf, PathBuf)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum PickMode {
+    Files,
+    Folders,
 }
 
 /// Shared selection dialogs. In append mode, source files that
@@ -1259,13 +1738,17 @@ struct PickOutcome {
 /// for a destination folder for a duplicate. Cancelling any
 /// dialog returns None and nothing is written by the caller.
 #[cfg(windows)]
-fn pick_pairs(current: Option<&Config>, append: bool) -> Option<PickOutcome> {
+fn pick_pairs(current: Option<&Config>, append: bool, own: &[PathBuf], mode: PickMode) -> Option<PickOutcome> {
+    let lang = current.map(|c| c.language).unwrap_or_default();
     let mut file_dialog = rfd::FileDialog::new()
-        .set_title(if append {
-            "Select additional backup file(s) to add, any file type - Ctrl/Shift click for multiple"
-        } else {
-            "Select backup file(s), any file type - Ctrl/Shift click for multiple"
-        })
+        .set_title(ui_text(
+            lang,
+            match (mode, append) {
+                (PickMode::Folders, _) => "picker_folders",
+                (PickMode::Files, true) => "picker_add_files",
+                (PickMode::Files, false) => "picker_files",
+            },
+        ))
         .add_filter("All files (*.*)", &["*"])
         .add_filter("Firebird backup (*.fdb)", &["fdb"]);
     if let Some(dir) = current
@@ -1275,11 +1758,28 @@ fn pick_pairs(current: Option<&Config>, append: bool) -> Option<PickOutcome> {
     {
         file_dialog = file_dialog.set_directory(dir);
     }
-    let source_files = file_dialog.pick_files()?;
+    let source_files = match mode {
+        PickMode::Files => file_dialog.pick_files()?,
+        PickMode::Folders => file_dialog.pick_folders()?,
+    };
     if source_files.is_empty() {
         return None;
     }
 
+    // Self-monitoring guard: the program's own log/config/exe
+    // can never be a source (backup feedback loop).
+    let mut skipped_own: Vec<PathBuf> = Vec::new();
+    let source_files: Vec<PathBuf> = source_files
+        .into_iter()
+        .filter(|source_file| {
+            if mode == PickMode::Files && is_own_file(source_file, own) {
+                skipped_own.push(source_file.clone());
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
     let mut skipped_duplicates: Vec<PathBuf> = Vec::new();
     let mut to_configure: Vec<PathBuf> = Vec::new();
     if append {
@@ -1307,16 +1807,16 @@ fn pick_pairs(current: Option<&Config>, append: bool) -> Option<PickOutcome> {
     // One destination-folder dialog per selected file. Cancelling
     // any dialog aborts without writing a partial config.
     let mut pairs: Vec<Pair> = Vec::new();
+    let mut skipped_nested: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut last_chosen: Option<PathBuf> = None;
     for source_file in to_configure {
         let file_name = source_file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| source_file.display().to_string());
-        let mut folder_dialog = rfd::FileDialog::new().set_title(&format!(
-            "Select the NAS folder for {}",
-            file_name
-        ));
+        let mut folder_dialog = rfd::FileDialog::new().set_title(
+            &ui_text(lang, "picker_folder_for").replacen("{}", &file_name, 1),
+        );
         // Pre-fill: this file's previously configured folder if it
         // was already configured, else the folder chosen just now
         // in this session.
@@ -1332,6 +1832,10 @@ fn pick_pairs(current: Option<&Config>, append: bool) -> Option<PickOutcome> {
             folder_dialog = folder_dialog.set_directory(dir);
         }
         let nas_folder = folder_dialog.pick_folder()?;
+        if pair_nesting_invalid(&source_file, &nas_folder) {
+            skipped_nested.push((source_file, nas_folder));
+            continue;
+        }
         last_chosen = Some(nas_folder.clone());
         pairs.push(Pair {
             source_file,
@@ -1342,21 +1846,37 @@ fn pick_pairs(current: Option<&Config>, append: bool) -> Option<PickOutcome> {
     Some(PickOutcome {
         pairs,
         skipped_duplicates,
+        skipped_own,
+        skipped_nested,
     })
 }
 
 #[cfg(not(windows))]
-fn pick_pairs(_current: Option<&Config>, _append: bool) -> Option<PickOutcome> {
+fn pick_pairs(_current: Option<&Config>, _append: bool, _own: &[PathBuf], _mode: PickMode) -> Option<PickOutcome> {
     None
 }
 
 /// Full re-selection (--configure / first run): the picked pairs
 /// replace the configured pairs; global keys are preserved.
-fn select_paths(current: Option<&Config>) -> Option<Config> {
-    let picked = pick_pairs(current, false)?;
+/// Returns (config, skipped own files, skipped nested pairs,
+/// number of newly picked file pairs). Existing folder pairs
+/// are preserved across a file re-selection.
+fn select_paths(
+    current: Option<&Config>,
+    own: &[PathBuf],
+) -> Option<(Config, Vec<PathBuf>, Vec<(PathBuf, PathBuf)>, usize)> {
+    let picked = pick_pairs(current, false, own, PickMode::Files)?;
+    let picked_count = picked.pairs.len();
     let mut config = current.cloned().unwrap_or_else(default_config);
-    config.pairs = picked.pairs;
-    Some(config)
+    let folder_pairs: Vec<Pair> = config
+        .pairs
+        .iter()
+        .filter(|pair| pair.source_file.is_dir())
+        .cloned()
+        .collect();
+    config.pairs = folder_pairs;
+    config.pairs.extend(picked.pairs);
+    Some((config, picked.skipped_own, picked.skipped_nested, picked_count))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1373,6 +1893,7 @@ enum AppendFlowError {
 fn append_via_dialogs(
     logger: &Logger,
     config_path: &Path,
+    mode: PickMode,
 ) -> Result<AppendOutcome, AppendFlowError> {
     let current = match fs::read_to_string(config_path) {
         Ok(text) => {
@@ -1384,13 +1905,21 @@ fn append_via_dialogs(
         }
         Err(_) => None,
     };
-    let picked = pick_pairs(current.as_ref(), true).ok_or(AppendFlowError::Cancelled)?;
+    let dir = config_path
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let own = own_files(&dir, config_path);
+    let picked =
+        pick_pairs(current.as_ref(), true, &own, mode).ok_or(AppendFlowError::Cancelled)?;
     let mut outcome = append_pairs(current.as_ref(), picked.pairs);
     // Duplicates skipped before the folder dialogs are reported
     // together with any append_pairs itself skipped.
     let mut skipped = picked.skipped_duplicates;
     skipped.extend(outcome.skipped_duplicates);
     outcome.skipped_duplicates = skipped;
+    outcome.skipped_own = picked.skipped_own;
+    outcome.skipped_nested = picked.skipped_nested;
     if outcome.added.is_empty() {
         return Ok(outcome);
     }
@@ -1406,6 +1935,19 @@ fn append_via_dialogs(
         logger.log(&format!(
             "Skipped already-configured source file: {}",
             duplicate.display()
+        ));
+    }
+    for own_file in &outcome.skipped_own {
+        logger.log(&format!(
+            "Skipped own file (monitoring it would cause a backup loop): {}",
+            own_file.display()
+        ));
+    }
+    for (source, destination) in &outcome.skipped_nested {
+        logger.log(&format!(
+            "Skipped nested pair (destination inside source or source inside destination): {} -> {}",
+            source.display(),
+            destination.display()
         ));
     }
     Ok(outcome)
@@ -1456,6 +1998,7 @@ struct CliArgs {
     once: bool,
     configure: bool,
     add: bool,
+    add_folder: bool,
     background: bool,
     autostart: Option<AutostartAction>,
     verify_autostart: bool,
@@ -1473,6 +2016,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<CliArgs, String> {
             "--once" => parsed.once = true,
             "--configure" => parsed.configure = true,
             "--add" => parsed.add = true,
+            "--add-folder" => parsed.add_folder = true,
             "--background" => parsed.background = true,
             "--install-autostart" => parsed.autostart = Some(AutostartAction::Install),
             "--uninstall-autostart" => parsed.autostart = Some(AutostartAction::Uninstall),
@@ -1636,12 +2180,65 @@ fn current_user_id() -> Option<String> {
     }
 }
 
+/// Decode schtasks.exe output. It writes in the Windows OEM
+/// code page (e.g. Big5 CP950 on zh-TW), not UTF-8, so plain
+/// from_utf8_lossy produced mojibake in log FAIL lines.
+/// Handles UTF-16LE BOM, valid UTF-8, then OEM code page via
+/// MultiByteToWideChar(CP_OEMCP) on Windows; never returns
+/// replacement-character garbage.
+fn decode_console_output(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units)
+            .replace('\u{fffd}', "");
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+        // SAFETY: standard two-call sizing pattern; buffers are
+        // sized from the first call's return value.
+        unsafe {
+            let needed = MultiByteToWideChar(
+                CP_OEMCP,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            );
+            if needed > 0 {
+                let mut wide = vec![0u16; needed as usize];
+                let written = MultiByteToWideChar(
+                    CP_OEMCP,
+                    0,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                    wide.as_mut_ptr(),
+                    needed,
+                );
+                if written > 0 {
+                    wide.truncate(written as usize);
+                    return String::from_utf16_lossy(&wide)
+                        .replace('\u{fffd}', "");
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).replace('\u{fffd}', "")
+}
+
 #[cfg(windows)]
 fn run_schtasks(logger: &Logger, args: &[String]) -> Option<(bool, String)> {
     match std::process::Command::new("schtasks.exe").args(args).output() {
         Ok(output) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let mut text = decode_console_output(&output.stdout).trim().to_string();
+            let stderr = decode_console_output(&output.stderr).trim().to_string();
             if !stderr.is_empty() {
                 if !text.is_empty() {
                     text.push('\n');
@@ -2302,6 +2899,10 @@ mod settings_window {
     const BTN_OPEN_LOG: usize = 205;
     const BTN_CLOSE: usize = 206;
     const BTN_ADD: usize = 207;
+    const BTN_ADD_FOLDER: usize = 208;
+    const BTN_LANG_ZH: usize = 211;
+    const BTN_LANG_EN: usize = 212;
+    const BTN_LANG_DE: usize = 213;
     const WM_SETFONT_MSG: u32 = 0x0030;
 
     struct SettingsState {
@@ -2312,7 +2913,8 @@ mod settings_window {
         config_path: PathBuf,
         status: HWND,
         result: HWND,
-        buttons: Vec<HWND>,
+        buttons: Vec<(usize, HWND)>,
+        lang: Lang,
     }
 
     thread_local! {
@@ -2367,9 +2969,23 @@ mod settings_window {
         SETTINGS.with(|cell| cell.borrow().as_ref().map(f))
     }
 
+    fn button_label_key(id: usize) -> Option<&'static str> {
+        match id {
+            BTN_INSTALL => Some("btn_install"),
+            BTN_UNINSTALL => Some("btn_uninstall"),
+            BTN_VERIFY => Some("btn_verify"),
+            BTN_RESELECT => Some("btn_reselect"),
+            BTN_ADD => Some("btn_add"),
+            BTN_ADD_FOLDER => Some("btn_add_folder"),
+            BTN_OPEN_LOG => Some("btn_open_log"),
+            BTN_CLOSE => Some("btn_close"),
+            _ => None,
+        }
+    }
+
     unsafe fn refresh_status() {
-        let Some((logger_ptr, status)) =
-            with_state(|state| (state.logger, state.status))
+        let Some((logger_ptr, status, lang)) =
+            with_state(|state| (state.logger, state.status, state.lang))
         else {
             return;
         };
@@ -2377,18 +2993,13 @@ mod settings_window {
         // (see SettingsState); no RefCell borrow is held here.
         let logger = unsafe { &*logger_ptr };
         let text = match query_autostart_command(logger) {
-            Some(Some(command)) => format!(
-                "開機自動啟動：已安裝\r\n排程工作：{}\r\n執行檔：{} --background",
-                AUTOSTART_TASK_NAME, command
-            ),
-            Some(None) => format!(
-                "開機自動啟動：已安裝\r\n排程工作：{}",
-                AUTOSTART_TASK_NAME
-            ),
-            None => format!(
-                "開機自動啟動：未安裝\r\n排程工作：{}（尚不存在）",
-                AUTOSTART_TASK_NAME
-            ),
+            Some(Some(command)) => ui_text(lang, "status_installed_cmd")
+                .replacen("{}", AUTOSTART_TASK_NAME, 1)
+                .replacen("{}", &command, 1),
+            Some(None) => ui_text(lang, "status_installed")
+                .replacen("{}", AUTOSTART_TASK_NAME, 1),
+            None => ui_text(lang, "status_not_installed")
+                .replacen("{}", AUTOSTART_TASK_NAME, 1),
         };
         set_text(status, &text);
     }
@@ -2402,14 +3013,19 @@ mod settings_window {
 
     unsafe fn set_buttons_enabled(enabled: bool) {
         let buttons = with_state(|state| state.buttons.clone()).unwrap_or_default();
-        for button in buttons {
+        for (_id, button) in buttons {
             EnableWindow(button, if enabled { 1 } else { 0 });
         }
     }
 
     unsafe fn on_button(id: usize, hwnd: HWND) {
-        let Some((logger_ptr, dir, config_path)) = with_state(|state| {
-            (state.logger, state.dir.clone(), state.config_path.clone())
+        let Some((logger_ptr, dir, config_path, lang)) = with_state(|state| {
+            (
+                state.logger,
+                state.dir.clone(),
+                state.config_path.clone(),
+                state.lang,
+            )
         }) else {
             return;
         };
@@ -2420,38 +3036,35 @@ mod settings_window {
         match id {
             BTN_INSTALL => {
                 set_buttons_enabled(false);
-                set_result("安裝中…");
+                set_result(ui_text(lang, "installing"));
                 let ok = install_autostart(logger);
-                set_result(if ok {
-                    "安裝完成：下次登入 Windows 時，備份監控會自動在背景常駐執行。\r\n建議按「測試排程」確認排程可運行。"
-                } else {
-                    "安裝失敗：詳細原因已寫入 log，請開啟 log 資料夾查看。"
-                });
+                set_result(ui_text(
+                    lang,
+                    if ok { "install_ok" } else { "install_fail" },
+                ));
                 refresh_status();
                 set_buttons_enabled(true);
             }
             BTN_UNINSTALL => {
                 set_buttons_enabled(false);
-                set_result("移除中…");
+                set_result(ui_text(lang, "removing"));
                 let ok = uninstall_autostart(logger);
-                set_result(if ok {
-                    "已移除開機自動啟動（或原本就未安裝）。設定、log 與備份皆未更動。"
-                } else {
-                    "移除失敗：詳細原因已寫入 log，請開啟 log 資料夾查看。"
-                });
+                set_result(ui_text(
+                    lang,
+                    if ok { "remove_ok" } else { "remove_fail" },
+                ));
                 refresh_status();
                 set_buttons_enabled(true);
             }
             BTN_VERIFY => {
                 set_buttons_enabled(false);
-                set_result("測試排程中：檢查排程定義並試跑一次，可能需要數十秒…");
+                set_result(ui_text(lang, "verifying"));
                 let (ok, lines) = verify_autostart_report(logger, &dir);
                 let mut text = lines.join("\r\n");
-                text.push_str(if ok {
-                    "\r\n\r\n結論：排程可運行。"
-                } else {
-                    "\r\n\r\n結論：排程驗證未通過，請依上方 FAIL 項目處理。"
-                });
+                text.push_str(ui_text(
+                    lang,
+                    if ok { "verify_ok" } else { "verify_fail" },
+                ));
                 set_result(&text);
                 refresh_status();
                 set_buttons_enabled(true);
@@ -2460,10 +3073,34 @@ mod settings_window {
                 set_buttons_enabled(false);
                 let current = fs::read_to_string(&config_path)
                     .ok()
-                    .map(|text| parse_config(&text).0)
-                    .filter(|config| !config.pairs.is_empty());
-                match select_paths(current.as_ref()) {
-                    Some(selected) => {
+                    .map(|text| parse_config(&text).0);
+                let own = own_files(&dir, &config_path);
+                match select_paths(current.as_ref(), &own) {
+                    Some((selected, skipped_own, skipped_nested, 0)) => {
+                        let mut text =
+                            String::from(ui_text(lang, "reselect_none_valid"));
+                        for own_file in &skipped_own {
+                            text.push_str(&format!(
+                                "\r\n{}",
+                                ui_text(lang, "own_skipped").replacen(
+                                    "{}",
+                                    &own_file.display().to_string(),
+                                    1
+                                )
+                            ));
+                        }
+                        for (source, destination) in &skipped_nested {
+                            text.push_str(&format!(
+                                "\r\n{}",
+                                ui_text(lang, "nested_skipped")
+                                    .replacen("{}", &source.display().to_string(), 1)
+                                    .replacen("{}", &destination.display().to_string(), 1)
+                            ));
+                        }
+                        let _ = selected;
+                        set_result(&text);
+                    }
+                    Some((selected, skipped_own, skipped_nested, _picked)) => {
                         match save_config_atomic(&config_path, &selected) {
                             Ok(()) => {
                                 for pair in &selected.pairs {
@@ -2473,9 +3110,27 @@ mod settings_window {
                                         pair.nas_folder.display()
                                     ));
                                 }
-                                set_result(
-                                    "設定已儲存。若監控程式正在背景常駐，新設定於下次啟動（重新登入或重跑排程）時生效。",
-                                );
+                                let mut text =
+                                    String::from(ui_text(lang, "reselect_saved"));
+                                for own_file in &skipped_own {
+                                    text.push_str(&format!(
+                                        "\r\n{}",
+                                        ui_text(lang, "own_skipped").replacen(
+                                            "{}",
+                                            &own_file.display().to_string(),
+                                            1
+                                        )
+                                    ));
+                                }
+                                for (source, destination) in &skipped_nested {
+                                    text.push_str(&format!(
+                                        "\r\n{}",
+                                        ui_text(lang, "nested_skipped")
+                                            .replacen("{}", &source.display().to_string(), 1)
+                                            .replacen("{}", &destination.display().to_string(), 1)
+                                    ));
+                                }
+                                set_result(&text);
                             }
                             Err(e) => {
                                 logger.log(&format!(
@@ -2483,52 +3138,106 @@ mod settings_window {
                                     config_path.display(),
                                     e
                                 ));
-                                set_result("設定儲存失敗，詳細原因已寫入 log。");
+                                set_result(ui_text(lang, "save_fail"));
                             }
                         }
                     }
-                    None => set_result("已取消重新選擇，設定未更動。"),
+                    None => set_result(ui_text(lang, "reselect_cancelled")),
                 }
                 refresh_status();
                 set_buttons_enabled(true);
             }
-            BTN_ADD => {
+            BTN_ADD | BTN_ADD_FOLDER => {
                 set_buttons_enabled(false);
-                match append_via_dialogs(logger, &config_path) {
+                let mode = if id == BTN_ADD_FOLDER {
+                    PickMode::Folders
+                } else {
+                    PickMode::Files
+                };
+                match append_via_dialogs(logger, &config_path, mode) {
                     Ok(outcome) if outcome.added.is_empty() => {
-                        let mut text = String::from(
-                            "未新增任何一組：所選檔案都已在設定中，設定未更動。",
-                        );
+                        let mut text = String::from(ui_text(lang, "add_none"));
                         for duplicate in &outcome.skipped_duplicates {
                             text.push_str(&format!(
-                                "\r\n已略過（已設定）：{}",
-                                duplicate.display()
+                                "\r\n{}",
+                                ui_text(lang, "add_skipped").replacen(
+                                    "{}",
+                                    &duplicate.display().to_string(),
+                                    1
+                                )
+                            ));
+                        }
+                        for own_file in &outcome.skipped_own {
+                            text.push_str(&format!(
+                                "\r\n{}",
+                                ui_text(lang, "own_skipped").replacen(
+                                    "{}",
+                                    &own_file.display().to_string(),
+                                    1
+                                )
+                            ));
+                        }
+                        for (source, destination) in &outcome.skipped_nested {
+                            text.push_str(&format!(
+                                "\r\n{}",
+                                ui_text(lang, "nested_skipped")
+                                    .replacen("{}", &source.display().to_string(), 1)
+                                    .replacen("{}", &destination.display().to_string(), 1)
                             ));
                         }
                         set_result(&text);
                     }
                     Ok(outcome) => {
-                        let mut text = format!(
-                            "已新增 {} 組備份檔與資料夾，設定已儲存。若監控程式正在背景常駐，新設定於下次啟動（重新登入或重跑排程）時生效。",
-                            outcome.added.len()
-                        );
+                        let mut text = ui_text(lang, "add_ok")
+                            .replacen("{}", &outcome.added.len().to_string(), 1);
                         for pair in &outcome.added {
                             text.push_str(&format!(
-                                "\r\n新增：{} -> {}",
-                                pair.source_file.display(),
-                                pair.nas_folder.display()
+                                "\r\n{}",
+                                ui_text(lang, "add_added")
+                                    .replacen(
+                                        "{}",
+                                        &pair.source_file.display().to_string(),
+                                        1
+                                    )
+                                    .replacen(
+                                        "{}",
+                                        &pair.nas_folder.display().to_string(),
+                                        1
+                                    )
                             ));
                         }
                         for duplicate in &outcome.skipped_duplicates {
                             text.push_str(&format!(
-                                "\r\n已略過（已設定）：{}",
-                                duplicate.display()
+                                "\r\n{}",
+                                ui_text(lang, "add_skipped").replacen(
+                                    "{}",
+                                    &duplicate.display().to_string(),
+                                    1
+                                )
+                            ));
+                        }
+                        for own_file in &outcome.skipped_own {
+                            text.push_str(&format!(
+                                "\r\n{}",
+                                ui_text(lang, "own_skipped").replacen(
+                                    "{}",
+                                    &own_file.display().to_string(),
+                                    1
+                                )
+                            ));
+                        }
+                        for (source, destination) in &outcome.skipped_nested {
+                            text.push_str(&format!(
+                                "\r\n{}",
+                                ui_text(lang, "nested_skipped")
+                                    .replacen("{}", &source.display().to_string(), 1)
+                                    .replacen("{}", &destination.display().to_string(), 1)
                             ));
                         }
                         set_result(&text);
                     }
                     Err(AppendFlowError::Cancelled) => {
-                        set_result("已取消新增，設定未更動。")
+                        set_result(ui_text(lang, "add_cancelled"))
                     }
                     Err(AppendFlowError::Save(e)) => {
                         logger.log(&format!(
@@ -2536,7 +3245,7 @@ mod settings_window {
                             config_path.display(),
                             e
                         ));
-                        set_result("設定儲存失敗，原設定未更動，詳細原因已寫入 log。");
+                        set_result(ui_text(lang, "add_save_fail"));
                     }
                 }
                 refresh_status();
@@ -2549,12 +3258,57 @@ mod settings_window {
                     .arg(&dir)
                     .spawn()
                 {
-                    Ok(_) => set_result("已開啟 log 資料夾。"),
+                    Ok(_) => set_result(ui_text(lang, "open_log_ok")),
                     Err(e) => {
                         logger.log(&format!("Failed to open log folder {}: {}", dir.display(), e));
-                        set_result("開啟 log 資料夾失敗，詳細原因已寫入 log。");
+                        set_result(ui_text(lang, "open_log_fail"));
                     }
                 }
+            }
+            BTN_LANG_ZH | BTN_LANG_EN | BTN_LANG_DE => {
+                let new_lang = match id {
+                    BTN_LANG_EN => Lang::En,
+                    BTN_LANG_DE => Lang::De,
+                    _ => Lang::ZhTw,
+                };
+                SETTINGS.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.lang = new_lang;
+                    }
+                });
+                // Persist as the Language global key, preserving
+                // pairs and every other global key.
+                let mut config = fs::read_to_string(&config_path)
+                    .ok()
+                    .map(|text| parse_config(&text).0)
+                    .unwrap_or_else(default_config);
+                config.language = new_lang;
+                let saved = save_config_atomic(&config_path, &config);
+                if let Err(e) = &saved {
+                    logger.log(&format!(
+                        "Failed to save language to {}: {}",
+                        config_path.display(),
+                        e
+                    ));
+                }
+                // Re-label the whole window immediately.
+                set_text(
+                    hwnd,
+                    &ui_text(new_lang, "title")
+                        .replacen("{}", release_version(), 1),
+                );
+                let buttons =
+                    with_state(|state| state.buttons.clone()).unwrap_or_default();
+                for (button_id, button) in buttons {
+                    if let Some(key) = button_label_key(button_id) {
+                        set_text(button, ui_text(new_lang, key));
+                    }
+                }
+                refresh_status();
+                set_result(ui_text(
+                    new_lang,
+                    if saved.is_ok() { "lang_switched" } else { "save_fail" },
+                ));
             }
             BTN_CLOSE => {
                 DestroyWindow(hwnd);
@@ -2571,53 +3325,86 @@ mod settings_window {
     ) -> LRESULT {
         match msg {
             WM_CREATE => {
+                let lang = with_state(|state| state.lang).unwrap_or_default();
                 let status = control(
                     hwnd,
                     "STATIC",
-                    "開機自動啟動狀態查詢中…",
+                    ui_text(lang, "status_querying"),
                     0, // SS_LEFT
                     0,
                     (20, 16, 540, 64),
                 );
                 let mut buttons = Vec::new();
-                let labels: [(usize, &str); 6] = [
-                    (BTN_INSTALL, "安裝開機自動啟動"),
-                    (BTN_UNINSTALL, "移除自動啟動"),
-                    (BTN_VERIFY, "測試排程"),
-                    (BTN_RESELECT, "重新選擇備份檔與資料夾"),
-                    (BTN_ADD, "新增一組備份檔與資料夾"),
-                    (BTN_OPEN_LOG, "開啟 log 資料夾"),
+                let label_ids: [usize; 7] = [
+                    BTN_INSTALL,
+                    BTN_UNINSTALL,
+                    BTN_VERIFY,
+                    BTN_RESELECT,
+                    BTN_ADD,
+                    BTN_ADD_FOLDER,
+                    BTN_OPEN_LOG,
                 ];
-                for (index, (id, label)) in labels.iter().enumerate() {
+                for (index, id) in label_ids.iter().enumerate() {
                     let y = 92 + (index as i32) * 44;
-                    buttons.push(control(
-                        hwnd,
-                        "BUTTON",
-                        label,
-                        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                    let label = button_label_key(*id)
+                        .map(|key| ui_text(lang, key))
+                        .unwrap_or("");
+                    buttons.push((
                         *id,
-                        (20, y, 300, 36),
+                        control(
+                            hwnd,
+                            "BUTTON",
+                            label,
+                            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                            *id,
+                            (20, y, 300, 36),
+                        ),
                     ));
                 }
-                buttons.push(control(
-                    hwnd,
-                    "BUTTON",
-                    "關閉",
-                    BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                buttons.push((
                     BTN_CLOSE,
-                    (440, 92, 120, 36),
+                    control(
+                        hwnd,
+                        "BUTTON",
+                        ui_text(lang, "btn_close"),
+                        BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                        BTN_CLOSE,
+                        (440, 92, 120, 36),
+                    ),
                 ));
+                // Language switch: native names, always readable
+                // whatever the current UI language is.
+                for (index, (id, label)) in [
+                    (BTN_LANG_ZH, "繁體中文"),
+                    (BTN_LANG_EN, "English"),
+                    (BTN_LANG_DE, "Deutsch"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    buttons.push((
+                        *id,
+                        control(
+                            hwnd,
+                            "BUTTON",
+                            label,
+                            BS_PUSHBUTTON as u32 | WS_TABSTOP,
+                            *id,
+                            (440, 140 + (index as i32) * 40, 120, 32),
+                        ),
+                    ));
+                }
                 let result = control(
                     hwnd,
                     "EDIT",
-                    "按「安裝開機自動啟動」後，登入 Windows 即自動常駐監控備份。\r\n按「測試排程」可立即驗證排程定義並試跑一次。\r\n不同資料夾的檔案可用「新增一組備份檔與資料夾」逐組加入，不會覆蓋既有設定。",
+                    ui_text(lang, "result_initial"),
                     ES_MULTILINE as u32
                         | ES_READONLY as u32
                         | WS_VSCROLL
                         | WS_BORDER
                         | WS_TABSTOP,
                     0,
-                    (20, 362, 540, 190),
+                    (20, 406, 540, 190),
                 );
                 SETTINGS.with(|cell| {
                     if let Some(state) = cell.borrow_mut().as_mut() {
@@ -2646,6 +3433,10 @@ mod settings_window {
     }
 
     pub(super) fn show(logger: &Logger, dir: &Path, config_path: &Path) {
+        let lang = fs::read_to_string(config_path)
+            .ok()
+            .map(|text| parse_config(&text).0.language)
+            .unwrap_or_default();
         SETTINGS.with(|cell| {
             *cell.borrow_mut() = Some(SettingsState {
                 logger: logger as *const Logger,
@@ -2654,6 +3445,7 @@ mod settings_window {
                 status: null_mut(),
                 result: null_mut(),
                 buttons: Vec::new(),
+                lang,
             });
         });
         // SAFETY: standard Win32 window creation and message loop.
@@ -2664,10 +3456,9 @@ mod settings_window {
         unsafe {
             let instance = GetModuleHandleW(null());
             let class_name = wide("PosBackupWatcherSettings");
-            let caption = wide(&format!(
-                "POS 備份監控設定 {}",
-                release_version()
-            ));
+            let caption = wide(
+                &ui_text(lang, "title").replacen("{}", release_version(), 1),
+            );
             let class = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(wndproc),
@@ -2698,7 +3489,7 @@ mod settings_window {
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 600,
-                604,
+                648,
                 null_mut(),
                 null_mut(),
                 instance,
@@ -2766,6 +3557,8 @@ fn print_help() {
          \x20 --add        Append backup file(s) and their NAS folder(s) to\n\
          \x20              the existing config without replacing it; use\n\
          \x20              repeatedly for files in different folders\n\
+         \x20 --add-folder Append folder backup pair(s): whole folder tree\n\
+         \x20              zipped with relative paths, same retention\n\
          \x20 --background Hide the console window (used by the logon task);\n\
          \x20              logging to the log file continues\n\
          \x20 --install-autostart    Create/replace the logon task and exit\n\
@@ -2774,7 +3567,8 @@ fn print_help() {
          \x20 --verify-autostart     Verify the logon task definition and\n\
          \x20                        test-run it on demand (PASS/FAIL per item)\n\
          \x20 --settings             Open the settings window (autostart\n\
-         \x20                        install/remove/test buttons)\n\
+         \x20                        install/remove/test buttons; UI language\n\
+         \x20                        zh-TW/en/de, saved as Language= in config)\n\
          \x20 --help       Show this help\n\
          \x20 --version    Show version",
         release_version(),
@@ -2838,18 +3632,26 @@ fn main() {
         let (ok, _lines) = verify_autostart_report(&logger, &dir);
         std::process::exit(if ok { 0 } else { 1 });
     }
-    if cli.add {
+    if cli.add || cli.add_folder {
         #[cfg(not(windows))]
         {
             eprintln!(
-                "--add selection dialogs are only available on Windows. Edit {} manually to add pairs.",
+                "--add/--add-folder selection dialogs are only available on Windows. Edit {} manually to add pairs.",
                 config_path.display()
             );
             std::process::exit(1);
         }
         #[cfg(windows)]
         {
-            match append_via_dialogs(&logger, &config_path) {
+            match append_via_dialogs(
+                &logger,
+                &config_path,
+                if cli.add_folder {
+                    PickMode::Folders
+                } else {
+                    PickMode::Files
+                },
+            ) {
                 Ok(outcome) => {
                     for pair in &outcome.added {
                         println!(
@@ -2862,6 +3664,19 @@ fn main() {
                         println!(
                             "Skipped (already configured): {}",
                             duplicate.display()
+                        );
+                    }
+                    for own_file in &outcome.skipped_own {
+                        println!(
+                            "Skipped (own log/config/executable; monitoring it would cause a backup loop): {}",
+                            own_file.display()
+                        );
+                    }
+                    for (source, destination) in &outcome.skipped_nested {
+                        println!(
+                            "Skipped (destination inside source or source inside destination): {} -> {}",
+                            source.display(),
+                            destination.display()
                         );
                     }
                     if outcome.added.is_empty() {
@@ -2893,10 +3708,30 @@ fn main() {
     let saved = saved.filter(|c| !c.pairs.is_empty());
     let need_select = configure || saved.is_none();
 
-    let config = if need_select {
+    let mut config = if need_select {
         logger.log("Opening selection dialogs (backup file(s), then one NAS folder per file)...");
-        match select_paths(saved.as_ref()) {
-            Some(selected) => {
+        let own = own_files(&dir, &config_path);
+        match select_paths(saved.as_ref(), &own) {
+            Some((selected, skipped_own, skipped_nested, picked_count)) => {
+                for own_file in &skipped_own {
+                    logger.log(&format!(
+                        "Skipped own file (monitoring it would cause a backup loop): {}",
+                        own_file.display()
+                    ));
+                }
+                for (source, destination) in &skipped_nested {
+                    logger.log(&format!(
+                        "Skipped nested pair (destination inside source or source inside destination): {} -> {}",
+                        source.display(),
+                        destination.display()
+                    ));
+                }
+                if picked_count == 0 && selected.pairs.is_empty() {
+                    logger.log(
+                        "No monitorable file selected (own log/config/executable cannot be monitored); config unchanged, exiting.",
+                    );
+                    return;
+                }
                 let config_saved =
                     match save_config_atomic(&config_path, &selected) {
                         Ok(()) => {
@@ -2995,6 +3830,27 @@ fn main() {
         }
         config
     };
+
+    // Self-monitoring guard for hand-edited configs: never sync
+    // the program's own log/config/exe (backup feedback loop).
+    {
+        let own = own_files(&dir, &config_path);
+        config.pairs.retain(|pair| {
+            if is_own_file(&pair.source_file, &own) {
+                logger.log(&format!(
+                    "Warning: skipping configured pair for own file {} (monitoring it would cause a backup loop). Remove it from the config.",
+                    pair.source_file.display()
+                ));
+                false
+            } else {
+                true
+            }
+        });
+        if config.pairs.is_empty() {
+            logger.log("No monitorable pairs remain after the own-file guard; exiting.");
+            std::process::exit(1);
+        }
+    }
 
     if config.max_bandwidth_mbps > 0 {
         logger.log(&format!(
@@ -3526,6 +4382,7 @@ mod tests {
             log_rotate_bytes: LOG_MAX_BYTES,
             max_bandwidth_mbps: 0,
             verify_nas_hash: false,
+            language: Lang::ZhTw,
         };
         let (parsed, errors) = parse_config(&format_config(&config));
         assert!(errors.is_empty());
@@ -4141,10 +4998,10 @@ mod tests {
             assert_eq!(entry.name(), *name);
             assert_eq!(entry.compression(), *method, "method for {}", name);
         }
-        // Folder source: clear skip, no crash, returns false.
+        // Folder source: tree ZIP syncs successfully (0.3).
         let folder_dest = root.join("dest-folder");
         fs::create_dir_all(&folder_dest).unwrap();
-        assert!(!sync_one_file(
+        assert!(sync_one_file(
             &logger,
             &src_dir,
             "src",
@@ -4178,6 +5035,7 @@ mod tests {
             log_rotate_bytes: 20 * 1024 * 1024,
             max_bandwidth_mbps: 50,
             verify_nas_hash: true,
+            language: Lang::De,
         };
         let outcome = append_pairs(
             Some(&existing),
@@ -4196,6 +5054,7 @@ mod tests {
         assert_eq!(outcome.config.log_rotate_bytes, existing.log_rotate_bytes);
         assert_eq!(outcome.config.max_bandwidth_mbps, 50);
         assert!(outcome.config.verify_nas_hash);
+        assert_eq!(outcome.config.language, Lang::De);
         // Formatted config round-trips with globals and UNC intact.
         let (again, errors) = parse_config(&format_config(&outcome.config));
         assert!(errors.is_empty());
@@ -4330,5 +5189,261 @@ mod tests {
         let cli = parse_args(["--add".to_string()].into_iter()).unwrap();
         assert!(cli.add);
         assert!(!cli.configure);
+    }
+
+    #[test]
+    fn language_parsing_and_config_round_trip() {
+        assert_eq!(Lang::parse("zh-TW"), Some(Lang::ZhTw));
+        assert_eq!(Lang::parse("en"), Some(Lang::En));
+        assert_eq!(Lang::parse("de"), Some(Lang::De));
+        assert_eq!(Lang::parse("fr"), None);
+        // Missing key defaults to zh-TW; invalid falls back with error.
+        let (config, errors) = parse_config("[A]\nSourceFile=D:\\A.fdb\nNasFolder=\\\\NAS\\Share\\A\n");
+        assert!(errors.is_empty());
+        assert_eq!(config.language, Lang::ZhTw);
+        let (config, errors) = parse_config("Language=xx\n[A]\nSourceFile=D:\\A.fdb\nNasFolder=\\\\NAS\\Share\\A\n");
+        assert_eq!(config.language, Lang::ZhTw);
+        assert_eq!(errors.len(), 1);
+        // Round-trip + append merge preserve Language.
+        let (config, _) = parse_config("Language=de\n[A]\nSourceFile=D:\\A.fdb\nNasFolder=\\\\NAS\\Share\\A\n");
+        assert_eq!(config.language, Lang::De);
+        let outcome = append_pairs(
+            Some(&config),
+            vec![pair(r"E:\B\B.fdb", r"\\NAS\Share\B")],
+        );
+        assert_eq!(outcome.config.language, Lang::De);
+        let (again, errors) = parse_config(&format_config(&outcome.config));
+        assert!(errors.is_empty());
+        assert_eq!(again.language, Lang::De);
+        assert!(format_config(&outcome.config).contains("Language=de"));
+    }
+
+    #[test]
+    fn ui_string_table_complete_all_languages() {
+        for key in UI_KEYS {
+            for lang in [Lang::ZhTw, Lang::En, Lang::De] {
+                assert!(
+                    !ui_text(lang, key).is_empty(),
+                    "missing {} for {:?}",
+                    key,
+                    lang
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn own_file_guard_detection() {
+        let dir = PathBuf::from(r"C:\POS-Backup-Watcher");
+        let config = dir.join(CONFIG_FILE_NAME);
+        let own = vec![
+            dir.join(LOG_FILE_NAME),
+            config.clone(),
+            dir.join("pos-backup-watcher.exe"),
+        ];
+        assert!(is_own_file(&dir.join(LOG_FILE_NAME), &own));
+        assert!(is_own_file(&config, &own));
+        assert!(is_own_file(&dir.join("pos-backup-watcher.exe"), &own));
+        // Case-insensitive.
+        assert!(is_own_file(
+            &PathBuf::from(r"c:\pos-backup-watcher\POS-BACKUP-WATCHER.LOG"),
+            &own
+        ));
+        assert!(!is_own_file(&dir.join("BackupA.fdb"), &own));
+        assert!(!is_own_file(
+            &PathBuf::from(r"D:\Data\pos-backup-watcher.log"),
+            &own
+        ));
+    }
+
+    #[test]
+    fn nested_pair_rejection() {
+        assert!(pair_nesting_invalid(
+            Path::new(r"D:\Data"),
+            Path::new(r"D:\Data\Backups")
+        ));
+        assert!(pair_nesting_invalid(
+            Path::new(r"D:\Data\Sub"),
+            Path::new(r"D:\Data")
+        ));
+        assert!(pair_nesting_invalid(
+            Path::new(r"D:\Data"),
+            Path::new(r"d:\data")
+        ));
+        assert!(!pair_nesting_invalid(
+            Path::new(r"D:\Data"),
+            Path::new(r"\\NAS\Share\Data")
+        ));
+        assert!(!pair_nesting_invalid(
+            Path::new(r"D:\Data"),
+            Path::new(r"D:\DataBackup")
+        ));
+    }
+
+    #[test]
+    fn decode_console_output_no_mojibake() {
+        assert_eq!(decode_console_output("hello".as_bytes()), "hello");
+        // UTF-16LE BOM.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "錯誤".encode_utf16() {
+            utf16.extend(unit.to_le_bytes());
+        }
+        assert_eq!(decode_console_output(&utf16), "錯誤");
+        // Invalid UTF-8 (Big5 bytes): no replacement characters.
+        let big5 = [0xBF, 0xF9, 0xBB, 0x7E];
+        let decoded = decode_console_output(&big5);
+        assert!(!decoded.contains('\u{fffd}'), "{:?}", decoded);
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "pos-backup-watcher-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn folder_backup_end_to_end() {
+        let root = temp_root("folder-e2e");
+        let src = root.join("MyData");
+        fs::create_dir_all(src.join("sub").join("deep")).unwrap();
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        fs::write(src.join("sub").join("b.xlsx"), b"sheet").unwrap();
+        fs::write(src.join("sub").join("deep").join("c.fdb"), b"db").unwrap();
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        // Pre-existing old versions: retention keeps latest 10.
+        for day in 1..=11 {
+            fs::write(
+                dest.join(format!("MyData-202601{:02}-120000.zip", day)),
+                b"old",
+            )
+            .unwrap();
+        }
+        let logger = Logger::new(root.join("test.log"), LOG_MAX_BYTES);
+        assert!(sync_one_file(&logger, &src, "MyData", &dest, true, 0, false));
+        let zips: Vec<PathBuf> = fs::read_dir(&dest)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|e| e == "zip").unwrap_or(false))
+            .collect();
+        assert_eq!(zips.len(), 10, "retention keeps latest 10 folder zips");
+        let newest = zips
+            .iter()
+            .max_by(|a, b| a.file_name().cmp(&b.file_name()))
+            .unwrap();
+        let file = File::open(newest).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.contains(&"MyData/".to_string()), "{:?}", names);
+        assert!(names.contains(&"MyData/a.txt".to_string()), "{:?}", names);
+        assert!(names.contains(&"MyData/sub/b.xlsx".to_string()), "{:?}", names);
+        assert!(
+            names.contains(&"MyData/sub/deep/c.fdb".to_string()),
+            "{:?}",
+            names
+        );
+        assert!(names.contains(&"MyData/empty/".to_string()), "{:?}", names);
+        // Per-extension compression inside the tree.
+        let xlsx = archive.by_name("MyData/sub/b.xlsx").unwrap();
+        assert_eq!(xlsx.compression(), zip::CompressionMethod::Stored);
+        drop(xlsx);
+        let txt = archive.by_name("MyData/a.txt").unwrap();
+        assert_eq!(txt.compression(), zip::CompressionMethod::Deflated);
+        drop(txt);
+        drop(archive);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_signature_detects_modify_add_delete() {
+        let root = temp_root("folder-sig");
+        let src = root.join("Tree");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"one").unwrap();
+        let sig1 = signature(&src).unwrap();
+        assert_eq!(sig1.file_count, 1);
+        assert_eq!(sig1.total_size, 3);
+        // Modify (size change).
+        fs::write(src.join("a.txt"), b"one-two-three").unwrap();
+        let sig2 = signature(&src).unwrap();
+        assert_ne!(sig1, sig2);
+        // Add.
+        fs::write(src.join("b.txt"), b"x").unwrap();
+        let sig3 = signature(&src).unwrap();
+        assert_eq!(sig3.file_count, 2);
+        assert_ne!(sig2, sig3);
+        // Delete.
+        fs::remove_file(src.join("b.txt")).unwrap();
+        let sig4 = signature(&src).unwrap();
+        assert_eq!(sig4.file_count, 1);
+        assert_ne!(sig3, sig4);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_zip_skips_symlinks_and_excludes_own_files() {
+        let root = temp_root("folder-skip");
+        let src = root.join("App");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("keep.txt"), b"keep").unwrap();
+        let own_log = src.join(LOG_FILE_NAME);
+        fs::write(&own_log, b"log").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(src.join("keep.txt"), src.join("link.txt")).unwrap();
+        let zip_path = root.join("out.zip");
+        let outcome = write_zip_folder(&src, &zip_path, &[own_log]).unwrap();
+        assert_eq!(outcome.excluded_own.len(), 1);
+        #[cfg(unix)]
+        assert_eq!(outcome.skipped_symlinks, 1);
+        let file = File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.contains(&"App/keep.txt".to_string()), "{:?}", names);
+        assert!(
+            !names.iter().any(|n| n.contains(LOG_FILE_NAME)),
+            "{:?}",
+            names
+        );
+        assert!(!names.iter().any(|n| n.contains("link.txt")), "{:?}", names);
+        drop(archive);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_file_folder_append_and_prefixes() {
+        let root = temp_root("mixed-append");
+        let folder = root.join("Backup");
+        fs::create_dir_all(&folder).unwrap();
+        let existing = Config {
+            pairs: vec![pair(r"D:\A\Backup.fdb", r"\\NAS\Share\A")],
+            ..default_config()
+        };
+        let outcome = append_pairs(
+            Some(&existing),
+            vec![Pair {
+                source_file: folder.clone(),
+                nas_folder: PathBuf::from(r"\NAS\Share\Folder"),
+            }],
+        );
+        assert_eq!(outcome.added.len(), 1);
+        let sources: Vec<PathBuf> = outcome
+            .config
+            .pairs
+            .iter()
+            .map(|pair| pair.source_file.clone())
+            .collect();
+        // File Backup.fdb -> Backup; folder Backup -> Backup-2.
+        assert_eq!(assign_prefixes(&sources), vec!["Backup", "Backup-2"]);
+        let _ = fs::remove_dir_all(&root);
     }
 }

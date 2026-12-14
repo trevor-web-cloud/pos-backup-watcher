@@ -15,12 +15,14 @@ failing never blocks the others. If two source files share the
 same stem (same name in different folders), their ZIP prefixes are
 disambiguated in config order (`Backup`, `Backup-2`, ...) with a
 logged warning, so their ZIPs and retention never collide.
-Version 0.3 adds append mode: the settings window's
-**新增一組備份檔與資料夾** button (and the `--add` flag) appends
-new file/folder pairs to the existing configuration without
-replacing it, so files that live in different folders can be
-added group by group (the Windows picker multi-selects within one
-folder at a time). Version 0.2 was the integrated release:
+Version 0.3 adds: append mode (the settings window's
+**新增一組備份檔與資料夾** button and the `--add` flag append new
+pairs without replacing existing ones, so files in different
+folders can be added group by group); **folder backup**
+(**新增資料夾備份** button / `--add-folder`); a settings-window
+language switch (繁體中文 / English / Deutsch); a self-monitoring
+guard (the program's own log/config/exe can never be a source);
+and 32-bit x86 + 64-bit x64 builds. Version 0.2 was the integrated release:
 general-file backup, logon autostart with a settings window,
 schedule verification, single-instance protection, and background
 mode, on top of the 0.1 sync engine (multi-file SMB sync,
@@ -36,7 +38,7 @@ optimisation).
 ## Usage
 
 ```
-pos-backup-watcher [--once] [--configure] [--add] [--background]
+pos-backup-watcher [--once] [--configure] [--add] [--add-folder] [--background]
 pos-backup-watcher --settings
 pos-backup-watcher --install-autostart
 pos-backup-watcher --uninstall-autostart
@@ -82,9 +84,44 @@ pos-backup-watcher --version
   a second copy logs that an instance is already running and exits
   without syncing (`--once`, `--configure`, `--add`, and the autostart
   management flags bypass the check).
-- **Folder backup is not supported** in this version: one regular
-  file per pair. A folder configured manually is logged as an
-  error and that pair is skipped; other pairs still run.
+- **Folder backup (0.3):** click **新增資料夾備份** in the
+  settings window (or run `--add-folder`), pick the folder(s) to
+  back up, then each folder's NAS destination. Each sync writes
+  one `<FolderName>-YYYYMMDD-HHMMSS.zip` (timestamp = newest file
+  mtime in the tree, or sync time for an empty folder) containing
+  the whole tree with relative paths and the top folder as root
+  entry; empty subfolders are preserved; Stored/Deflate is chosen
+  per file extension; retention keeps the latest 10 per folder.
+  Change detection polls a metadata signature (file count + total
+  size + newest mtime), so a same-size, same-mtime content
+  rewrite is not detected. Symlinks/junctions are skipped, never
+  followed; unreadable/locked files are skipped with a log
+  warning naming them and the rest still backs up. A destination
+  inside the source folder (or the source inside the
+  destination) is rejected. If the program's own folder is
+  backed up, its log/config/exe are excluded from the ZIP.
+- **Self-monitoring guard:** the program's own
+  `pos-backup-watcher.log`, config file, and exe can never be
+  selected as a source (syncing the log would change the log and
+  re-sync forever). A hand-edited config containing such a pair
+  is skipped at startup with a log warning.
+- **Keep the exe in a local folder** (e.g. `C:\POS-Backup-Watcher`)
+  with its config and log; only the destinations belong on the
+  NAS. Running the exe itself from a UNC share makes logon
+  autostart depend on network and SMB authentication being ready
+  at sign-in.
+- **Language:** the settings window has 繁體中文 / English /
+  Deutsch switch buttons; switching re-labels the window
+  immediately and saves `Language=zh-TW|en|de` in the config
+  (default `zh-TW`). The settings window and picker dialogs are
+  localized; console and log output stay in English.
+- **Which download:** 64-bit Windows → `...-msvc-crt-static.exe`
+  (x64); 32-bit Windows → `...-msvc-crt-static-x86.exe`. The x86
+  build also runs on 64-bit Windows, but x64 is preferred there.
+  Windows 10/11 are verified via CI; the exe declares subsystem
+  version 6.01 so Windows 7 SP1 is expected to work but is **not
+  verified on real Windows 7**. Windows XP is not supported
+  (the modern Rust/MSVC toolchain no longer targets XP).
 
 ## Architecture: resident from logon (autostart)
 
@@ -95,9 +132,11 @@ in to Windows, built into the software rather than set up by hand:
   **安裝開機自動啟動** (install autostart), **移除自動啟動**
   (remove autostart), **測試排程** (test the schedule, PASS/FAIL
   per item), **重新選擇備份檔與資料夾** (re-pick files/folders,
-  replacing all pairs), **新增一組備份檔與資料夾** (append new
-  pairs without replacing existing ones), **開啟 log 資料夾**
-  (open the log folder), and 關閉 (close). The
+  replacing file pairs; folder pairs are preserved),
+  **新增一組備份檔與資料夾** (append new file pairs),
+  **新增資料夾備份** (append folder backup pairs), **開啟 log
+  資料夾** (open the log folder), 關閉 (close), and the
+  繁體中文 / English / Deutsch language switch buttons. The
   window shows the current autostart status (installed or not,
   task name, exe path), refreshed after every action, and never
   starts watch mode itself. After first-run configuration is
@@ -299,6 +338,12 @@ NasFolder=\\NAS\Share\POS2000-A
 SourceFile=D:\Backup\BackupB.fdb
 NasFolder=\\NAS\Share\POS2000-B
 ```
+
+`SourceFile=` may point to a **folder** for folder backup (the
+key name is kept for compatibility with 0.2 configs). Global keys
+(throttle, idle, bandwidth, `VerifyNasHash`, `Language`) sit
+above the sections and are preserved by append/reconfigure
+writes.
 
 The old format with no sections (one `SourceFile=` + one
 `NasFolder=`, or repeated `SourceFile=` lines sharing one
