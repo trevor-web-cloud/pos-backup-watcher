@@ -1,4 +1,4 @@
-# POS Backup Watcher 0.4 (Rust)
+# POS Backup Watcher 0.5 (Rust)
 
 A single-executable resident watcher for **two or more files of
 any type** — POS2000 database backups (`.fdb`), documents,
@@ -15,7 +15,15 @@ failing never blocks the others. If two source files share the
 same stem (same name in different folders), their ZIP prefixes are
 disambiguated in config order (`Backup`, `Backup-2`, ...) with a
 logged warning, so their ZIPs and retention never collide.
-Version 0.4 fixes the launch behaviour: every interactive launch
+Version 0.5 adds **config hot-reload**: the resident instance
+polls the config file every 5 seconds and applies added, removed,
+or changed pairs and global settings within a few seconds — pairs
+added in the settings window while the watcher is resident start
+being watched (with a prompt initial sync) without waiting for
+the next logon or restart. Unchanged pairs keep their throttle
+clocks and pending schedules; an invalid or half-written config
+is ignored with a log warning and the previous configuration
+keeps running. Version 0.4 fixed the launch behaviour: every interactive launch
 (plain double-click, no flags) opens the settings window first,
 whether a config already exists or not, so new files/folders can
 be added on later runs too; closing the window starts watching.
@@ -92,9 +100,26 @@ pos-backup-watcher --version
   then poll every 5 seconds, re-sync only what changed; stop
   with Ctrl+C). If a resident instance is already running, the
   window still opens with a notice; closing it exits without
-  starting a second watcher, and added pairs take effect when
-  the resident instance next starts (sign in again or re-run
-  the task).
+  starting a second watcher; the resident instance hot-reloads
+  the config within a few seconds, so added pairs start being
+  watched immediately, with no restart and no waiting for the
+  next logon.
+- **Config hot-reload (0.5):** in watch mode (including the
+  `--background` resident instance) the config file signature
+  (length + mtime + content hash, reliable over SMB) is checked
+  every 5-second poll cycle; a change must be stable across two
+  checks before it is applied, so a half-written config is never
+  used. Added pairs are watched immediately and get a prompt
+  initial sync (stability wait applies; their throttle clock
+  starts from that sync); removed pairs stop being watched and
+  their pending syncs are cancelled; a changed destination
+  syncs promptly to the new folder; global settings (throttle,
+  idle, bandwidth, hash verification, log rotation, language)
+  apply from the reload. Unchanged pairs keep their state — no
+  duplicate syncs. Hand edits to the config file go through the
+  same path. If the config is deleted or becomes invalid, the
+  previous configuration keeps running and a warning is logged;
+  fixing or recreating the file reloads it.
 - **`--watch`** skips the settings window and watches
   immediately (scripted/manual console runs); **`--background`**
   does the same and hides the console (used by the logon task).

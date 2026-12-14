@@ -151,9 +151,9 @@ fn ui_text(lang: Lang, key: &str) -> &'static str {
         ("verify_fail", Lang::ZhTw) => "\r\n\r\n結論：排程驗證未通過，請依上方 FAIL 項目處理。",
         ("verify_fail", Lang::En) => "\r\n\r\nConclusion: schedule verification failed; see the FAIL items above.",
         ("verify_fail", Lang::De) => "\r\n\r\nErgebnis: Zeitplanprüfung fehlgeschlagen; siehe FAIL-Punkte oben.",
-        ("reselect_saved", Lang::ZhTw) => "設定已儲存。若監控程式正在背景常駐，新設定於下次啟動（重新登入或重跑排程）時生效。",
-        ("reselect_saved", Lang::En) => "Settings saved. If the watcher is resident in the background, the new settings take effect at its next start (sign in again or re-run the task).",
-        ("reselect_saved", Lang::De) => "Einstellungen gespeichert. Läuft die Überwachung resident im Hintergrund, gelten die neuen Einstellungen ab dem nächsten Start (erneut anmelden oder Aufgabe erneut ausführen).",
+        ("reselect_saved", Lang::ZhTw) => "設定已儲存。若監控程式正在背景常駐，數秒內即自動套用新設定，不需重新啟動。",
+        ("reselect_saved", Lang::En) => "Settings saved. If the watcher is resident in the background, it picks up the new settings within a few seconds; no restart needed.",
+        ("reselect_saved", Lang::De) => "Einstellungen gespeichert. Läuft die Überwachung resident im Hintergrund, übernimmt sie die neuen Einstellungen innerhalb weniger Sekunden; kein Neustart nötig.",
         ("save_fail", Lang::ZhTw) => "設定儲存失敗，詳細原因已寫入 log。",
         ("save_fail", Lang::En) => "Failed to save settings; details were written to the log.",
         ("save_fail", Lang::De) => "Einstellungen konnten nicht gespeichert werden; Details stehen im Log.",
@@ -169,9 +169,9 @@ fn ui_text(lang: Lang, key: &str) -> &'static str {
         ("add_skipped", Lang::ZhTw) => "已略過（已設定）：{}",
         ("add_skipped", Lang::En) => "Skipped (already configured): {}",
         ("add_skipped", Lang::De) => "Übersprungen (bereits konfiguriert): {}",
-        ("add_ok", Lang::ZhTw) => "已新增 {} 組備份檔與資料夾，設定已儲存。若監控程式正在背景常駐，新設定於下次啟動（重新登入或重跑排程）時生效。",
-        ("add_ok", Lang::En) => "Added {} backup file/folder pair(s); settings saved. If the watcher is resident in the background, the new settings take effect at its next start (sign in again or re-run the task).",
-        ("add_ok", Lang::De) => "{} Sicherungsdatei/Ordner-Paar(e) hinzugefügt; Einstellungen gespeichert. Läuft die Überwachung resident im Hintergrund, gelten die neuen Einstellungen ab dem nächsten Start (erneut anmelden oder Aufgabe erneut ausführen).",
+        ("add_ok", Lang::ZhTw) => "已新增 {} 組備份檔與資料夾，設定已儲存。若監控程式正在背景常駐，數秒內即自動套用並開始監控新組別，不需重新啟動。",
+        ("add_ok", Lang::En) => "Added {} backup file/folder pair(s); settings saved. If the watcher is resident in the background, it picks up the new pairs within a few seconds and starts watching them; no restart needed.",
+        ("add_ok", Lang::De) => "{} Sicherungsdatei/Ordner-Paar(e) hinzugefügt; Einstellungen gespeichert. Läuft die Überwachung resident im Hintergrund, übernimmt sie die neuen Paare innerhalb weniger Sekunden und überwacht sie; kein Neustart nötig.",
         ("add_added", Lang::ZhTw) => "新增：{} -> {}",
         ("add_added", Lang::En) => "Added: {} -> {}",
         ("add_added", Lang::De) => "Hinzugefügt: {} -> {}",
@@ -217,9 +217,9 @@ fn ui_text(lang: Lang, key: &str) -> &'static str {
         ("pairs_list", Lang::ZhTw) => "目前設定的備份（關閉此視窗即開始監控）：",
         ("pairs_list", Lang::En) => "Configured backups (close this window to start watching):",
         ("pairs_list", Lang::De) => "Konfigurierte Sicherungen (Fenster schließen, um die Überwachung zu starten):",
-        ("resident_running", Lang::ZhTw) => "注意：監控程式已在背景常駐執行。此視窗可新增／修改設定，關閉後不會啟動第二份監控；新設定於常駐程式下次啟動（重新登入或重跑排程）時生效。",
-        ("resident_running", Lang::En) => "Note: the watcher is already resident in the background. You can add/change settings here; closing this window will not start a second watcher. New settings take effect when the resident instance next starts (sign in again or re-run the task).",
-        ("resident_running", Lang::De) => "Hinweis: Die Überwachung läuft bereits resident im Hintergrund. Einstellungen können hier ergänzt/geändert werden; beim Schließen wird keine zweite Überwachung gestartet. Neue Einstellungen gelten ab dem nächsten Start der residenten Instanz (erneut anmelden oder Aufgabe erneut ausführen).",
+        ("resident_running", Lang::ZhTw) => "注意：監控程式已在背景常駐執行。此視窗可新增／修改設定，關閉後不會啟動第二份監控；常駐程式會在數秒內自動套用新設定，不需重新啟動。",
+        ("resident_running", Lang::En) => "Note: the watcher is already resident in the background. You can add/change settings here; closing this window will not start a second watcher. The resident instance picks up new settings within a few seconds; no restart needed.",
+        ("resident_running", Lang::De) => "Hinweis: Die Überwachung läuft bereits resident im Hintergrund. Einstellungen können hier ergänzt/geändert werden; beim Schließen wird keine zweite Überwachung gestartet. Die residente Instanz übernimmt neue Einstellungen innerhalb weniger Sekunden; kein Neustart nötig.",
         _ => "",
     }
 }
@@ -873,6 +873,252 @@ impl AdaptiveState {
     }
 }
 
+
+/// Per-pair watch state, kept across config hot-reloads for
+/// unchanged pairs so throttle clocks, pending schedules, and
+/// idle state survive a reload (0.5).
+#[derive(Debug, Clone)]
+struct PairState {
+    last_seen: Option<Signature>,
+    last_sync: Option<Instant>,
+    pending: bool,
+    pending_logged: bool,
+    due_at: Option<Instant>,
+    missing_reported: bool,
+    adaptive: AdaptiveState,
+}
+
+impl PairState {
+    fn fresh(source: &Path, now: Instant) -> Self {
+        PairState {
+            last_seen: signature(source).ok(),
+            last_sync: None,
+            pending: false,
+            pending_logged: false,
+            due_at: None,
+            missing_reported: false,
+            adaptive: AdaptiveState::new(now),
+        }
+    }
+}
+
+/// One watched pair plus its ZIP prefix and state.
+#[derive(Debug, Clone)]
+struct WatchPair {
+    pair: Pair,
+    prefix: String,
+    state: PairState,
+    /// Added by hot-reload (or startup): sync promptly once,
+    /// respecting the stability wait, then start its throttle
+    /// clock from that sync.
+    needs_initial_sync: bool,
+}
+
+struct ReloadOutcome {
+    watch: Vec<WatchPair>,
+    added: Vec<Pair>,
+    removed: Vec<Pair>,
+    changed: Vec<Pair>,
+}
+
+fn pair_identity(pair: &Pair) -> (String, String) {
+    (
+        source_path_key(&pair.source_file),
+        source_path_key(&pair.nas_folder),
+    )
+}
+
+/// Merge a reloaded pair list into the running watch list (0.5
+/// hot-reload diff). Exact (source, destination) matches keep
+/// their full state; a same-source pair with a new destination
+/// keeps its state and is scheduled for a prompt sync to the new
+/// destination; new sources start fresh with an initial sync;
+/// pairs no longer configured are dropped (pending syncs
+/// cancelled with them). ZIP prefixes are recomputed over the
+/// new list so retention names stay collision-free.
+fn merge_reloaded_pairs(
+    old: Vec<WatchPair>,
+    new_pairs: &[Pair],
+    now: Instant,
+) -> ReloadOutcome {
+    let sources: Vec<PathBuf> = new_pairs.iter().map(|p| p.source_file.clone()).collect();
+    let prefixes = assign_prefixes(&sources);
+    let mut remaining = old;
+    let mut watch: Vec<WatchPair> = Vec::new();
+    let mut added: Vec<Pair> = Vec::new();
+    let mut changed: Vec<Pair> = Vec::new();
+    for (pair, prefix) in new_pairs.iter().zip(prefixes.iter()) {
+        let identity = pair_identity(pair);
+        if let Some(pos) = remaining
+            .iter()
+            .position(|w| pair_identity(&w.pair) == identity)
+        {
+            let mut kept = remaining.remove(pos);
+            kept.pair = pair.clone();
+            kept.prefix = prefix.clone();
+            watch.push(kept);
+            continue;
+        }
+        let source_key = source_path_key(&pair.source_file);
+        if let Some(pos) = remaining
+            .iter()
+            .position(|w| source_path_key(&w.pair.source_file) == source_key)
+        {
+            let mut kept = remaining.remove(pos);
+            kept.pair = pair.clone();
+            kept.prefix = prefix.clone();
+            // Destination changed: sync promptly to the new
+            // folder instead of waiting out the throttle.
+            kept.state.pending = true;
+            kept.state.due_at = Some(now);
+            changed.push(pair.clone());
+            watch.push(kept);
+            continue;
+        }
+        added.push(pair.clone());
+        watch.push(WatchPair {
+            pair: pair.clone(),
+            prefix: prefix.clone(),
+            state: PairState::fresh(&pair.source_file, now),
+            needs_initial_sync: true,
+        });
+    }
+    let removed: Vec<Pair> = remaining.into_iter().map(|w| w.pair).collect();
+    ReloadOutcome {
+        watch,
+        added,
+        removed,
+        changed,
+    }
+}
+
+/// Content signature of the config file for hot-reload polling:
+/// length + mtime + SHA-256 of contents. The hash makes the
+/// check reliable over SMB, where mtime granularity and caching
+/// can hide a same-size edit; the config is tiny, so reading it
+/// every poll cycle is cheap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigSignature {
+    len: u64,
+    modified: Option<SystemTime>,
+    hash: String,
+}
+
+fn config_signature(path: &Path) -> Option<ConfigSignature> {
+    let bytes = fs::read(path).ok()?;
+    let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(ConfigSignature {
+        len: bytes.len() as u64,
+        modified,
+        hash: format!("{:X}", hasher.finalize()),
+    })
+}
+
+enum ConfigReload {
+    /// Config unchanged (or a known-invalid config still in place).
+    Unchanged,
+    /// A change was seen once; waiting for it to be stable
+    /// across a second check (debounce against half-written
+    /// files, e.g. a settings save or hand edit in progress).
+    Pending,
+    /// Stable new config, parsed cleanly.
+    Ready(Config),
+    /// Stable but unreadable/invalid/missing config: keep the
+    /// previous configuration and report once per distinct file.
+    Invalid(String),
+}
+
+/// Polls the config file for hot-reload (0.5). A change must be
+/// seen with an identical signature on two consecutive polls
+/// before it is parsed and applied, so a half-written config is
+/// never applied. An invalid config never drops existing pairs.
+struct ConfigWatcher {
+    path: PathBuf,
+    applied: Option<ConfigSignature>,
+    candidate: Option<ConfigSignature>,
+    invalid_reported: Option<ConfigSignature>,
+    missing_reported: bool,
+}
+
+impl ConfigWatcher {
+    fn new(path: PathBuf) -> Self {
+        let applied = config_signature(&path);
+        ConfigWatcher {
+            path,
+            applied,
+            candidate: None,
+            invalid_reported: None,
+            missing_reported: false,
+        }
+    }
+
+    fn poll(&mut self) -> ConfigReload {
+        let sig = match config_signature(&self.path) {
+            Some(sig) => sig,
+            None => {
+                self.candidate = None;
+                if self.applied.is_some() && !self.missing_reported {
+                    self.missing_reported = true;
+                    return ConfigReload::Invalid(format!(
+                        "config file {} is missing or unreadable; keeping the previous configuration",
+                        self.path.display()
+                    ));
+                }
+                return ConfigReload::Unchanged;
+            }
+        };
+        self.missing_reported = false;
+        if Some(&sig) == self.applied.as_ref() {
+            self.candidate = None;
+            self.invalid_reported = None;
+            return ConfigReload::Unchanged;
+        }
+        if Some(&sig) == self.invalid_reported.as_ref() {
+            return ConfigReload::Unchanged;
+        }
+        if self.candidate.as_ref() != Some(&sig) {
+            self.candidate = Some(sig);
+            return ConfigReload::Pending;
+        }
+        // Same signature on two consecutive polls: stable.
+        self.candidate = None;
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.invalid_reported = Some(sig);
+                return ConfigReload::Invalid(format!(
+                    "config file {} could not be read ({}); keeping the previous configuration",
+                    self.path.display(),
+                    e
+                ));
+            }
+        };
+        // The file may have changed again between signature and
+        // read; only apply if what we parsed is what we signed.
+        if config_signature(&self.path).as_ref() != Some(&sig) {
+            return ConfigReload::Pending;
+        }
+        let (config, errors) = parse_config(&text);
+        if !errors.is_empty() || config.pairs.is_empty() {
+            self.invalid_reported = Some(sig);
+            let reason = if errors.is_empty() {
+                "no configured pairs".to_string()
+            } else {
+                errors.join(" ")
+            };
+            return ConfigReload::Invalid(format!(
+                "reloaded config is invalid ({}); keeping the previous configuration",
+                reason
+            ));
+        }
+        self.applied = Some(sig);
+        self.invalid_reported = None;
+        ConfigReload::Ready(config)
+    }
+}
+
 /// True when the log file should rotate (exceeds the threshold,
 /// default 10 MB).
 fn should_rotate_log(size_bytes: u64, max_bytes: u64) -> bool {
@@ -911,7 +1157,7 @@ fn is_rotated_log_zip_name(name: &str) -> bool {
 /// log. The latest 10 rotated log ZIPs are kept.
 struct Logger {
     log_file: PathBuf,
-    max_bytes: u64,
+    max_bytes: std::cell::Cell<u64>,
     rotation_failed: std::cell::Cell<bool>,
 }
 
@@ -919,11 +1165,17 @@ impl Logger {
     fn new(log_file: PathBuf, max_bytes: u64) -> Self {
         let logger = Logger {
             log_file,
-            max_bytes,
+            max_bytes: std::cell::Cell::new(max_bytes),
             rotation_failed: std::cell::Cell::new(false),
         };
         logger.check_rotation();
         logger
+    }
+
+    /// Hot-reload (0.5): a changed LogRotateMB/LogRotateBytes
+    /// applies to the running instance.
+    fn set_max_bytes(&self, max_bytes: u64) {
+        self.max_bytes.set(max_bytes);
     }
 
     fn check_rotation(&self) {
@@ -931,7 +1183,7 @@ impl Logger {
             return;
         }
         let size = fs::metadata(&self.log_file).map(|m| m.len()).unwrap_or(0);
-        if !should_rotate_log(size, self.max_bytes) {
+        if !should_rotate_log(size, self.max_bytes.get()) {
             return;
         }
         let dir = self
@@ -2101,8 +2353,8 @@ fn after_settings_decision(resident_running: bool) -> AfterSettings {
 
 /// Probe (without holding) whether a resident watcher already
 /// holds the single-instance guard, so a second double-click can
-/// still open the settings window and warn that changes apply at
-/// the resident instance's next start. The guard is acquired and
+/// still open the settings window and note that the resident
+/// instance hot-reloads config changes within a few seconds. The guard is acquired and
 /// immediately dropped; the authoritative check happens again
 /// before watch mode starts.
 fn resident_running(dir: &Path, logger: &Logger) -> bool {
@@ -3884,7 +4136,7 @@ fn main() {
         // If a resident instance is already running, the window
         // still opens (with a notice); after it closes, the
         // single-instance check below exits without a second
-        // watcher and changes apply at the resident's next start.
+        // watcher; the resident hot-reloads the config within seconds.
         let existing = saved.clone().unwrap_or_else(|| unreachable!());
         let resident = resident_running(&dir, &logger);
         logger.log(&format!(
@@ -4100,8 +4352,6 @@ fn main() {
         }
     }
 
-    let interval = config.min_sync_interval;
-
     if once {
         // --once bypasses the throttle entirely.
         let mut all_ok = true;
@@ -4135,7 +4385,7 @@ fn main() {
                 AfterSettings::ExitResidentRunning
             );
             logger.log(
-                "Another pos-backup-watcher instance is already running (resident watcher); exiting without starting a second watcher. Settings changes take effect when the resident instance next starts (sign in again or re-run the task).",
+                "Another pos-backup-watcher instance is already running (resident watcher); exiting without starting a second watcher. The resident instance picks up settings changes within a few seconds (config hot-reload); no restart needed.",
             );
             return;
         }
@@ -4166,7 +4416,7 @@ fn main() {
     logger.log(&format!(
         "Each file syncs to its own folder as <FileStem>-YYYYMMDD-HHMMSS.zip, keeping latest {} versions per file; minimum sync interval per file: {}s; idle after {}s unchanged, idle check every {}s (Ctrl+C to stop)",
         KEEP_LATEST,
-        interval.as_secs(),
+        config.min_sync_interval.as_secs(),
         config.idle_after.as_secs(),
         config.idle_check_interval.as_secs()
     ));
@@ -4181,46 +4431,46 @@ fn main() {
         });
     }
 
-    struct PairState {
-        last_seen: Option<Signature>,
-        last_sync: Option<Instant>,
-        pending: bool,
-        pending_logged: bool,
-        due_at: Option<Instant>,
-        missing_reported: bool,
-        adaptive: AdaptiveState,
-    }
-    let mut states: Vec<PairState> = config
+    let mut watch: Vec<WatchPair> = config
         .pairs
         .iter()
-        .map(|p| PairState {
-            last_seen: signature(&p.source_file).ok(),
-            last_sync: None,
-            pending: false,
-            pending_logged: false,
-            due_at: None,
-            missing_reported: false,
-            adaptive: AdaptiveState::new(Instant::now()),
+        .zip(prefixes.iter())
+        .map(|(pair, prefix)| WatchPair {
+            pair: pair.clone(),
+            prefix: prefix.clone(),
+            state: PairState::fresh(&pair.source_file, Instant::now()),
+            needs_initial_sync: true,
         })
         .collect();
+    // Config hot-reload (0.5): the resident instance polls the
+    // config file every poll cycle and applies added/removed/
+    // changed pairs and global settings without a restart.
+    let mut config_watcher = ConfigWatcher::new(config_path.clone());
+    let mut next_config_check = Instant::now() + Duration::from_secs(POLL_SECONDS);
+    logger.log(
+        "Config hot-reload active: changes to the config file (settings window or hand edits) are picked up within a few seconds; no restart needed.",
+    );
 
     // Startup sync: every pair immediately, regardless of throttle;
     // sets each file's throttle clock on success.
-    for i in 0..config.pairs.len() {
-        let pair = &config.pairs[i];
-        if sync_one_file(&logger, &pair.source_file, &prefixes[i], &pair.nas_folder, false, config.max_bandwidth_mbps, config.verify_nas_hash) {
-            states[i].last_sync = Some(Instant::now());
+    for i in 0..watch.len() {
+        let pair = watch[i].pair.clone();
+        let prefix = watch[i].prefix.clone();
+        if sync_one_file(&logger, &pair.source_file, &prefix, &pair.nas_folder, false, config.max_bandwidth_mbps, config.verify_nas_hash) {
+            watch[i].state.last_sync = Some(Instant::now());
         } else {
-            states[i].pending = true;
-            states[i].due_at = Some(Instant::now() + retry_delay(interval));
+            watch[i].state.pending = true;
+            watch[i].state.due_at =
+                Some(Instant::now() + retry_delay(config.min_sync_interval));
             logger.log(&format!(
                 "[{}] Startup sync failed; will retry after {}s.",
                 pair.source_file.display(),
-                retry_delay(interval).as_secs()
+                retry_delay(config.min_sync_interval).as_secs()
             ));
         }
-        states[i].last_seen = signature(&pair.source_file).ok();
-        states[i].adaptive = AdaptiveState::new(Instant::now());
+        watch[i].needs_initial_sync = false;
+        watch[i].state.last_seen = signature(&pair.source_file).ok();
+        watch[i].state.adaptive = AdaptiveState::new(Instant::now());
     }
 
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -4229,8 +4479,8 @@ fn main() {
         // so Ctrl+C stays responsive. No metadata is polled while
         // sleeping; an Idle file never delays Active files.
         let now = Instant::now();
-        let mut nearest: Option<Instant> = None;
-        for state in states.iter() {
+        let mut nearest: Option<Instant> = Some(next_config_check);
+        for state in watch.iter().map(|w| &w.state) {
             for deadline in [Some(state.adaptive.next_check), state.due_at]
                 .into_iter()
                 .flatten()
@@ -4256,14 +4506,116 @@ fn main() {
             break;
         }
         let now = Instant::now();
-        for i in 0..config.pairs.len() {
-            let pair = &config.pairs[i];
+        if now >= next_config_check {
+            next_config_check = now + Duration::from_secs(POLL_SECONDS);
+            match config_watcher.poll() {
+                ConfigReload::Ready(mut new_config) => {
+                    let own = own_files(&dir, &config_path);
+                    new_config.pairs.retain(|pair| {
+                        if is_own_file(&pair.source_file, &own) {
+                            logger.log(&format!(
+                                "Config hot-reload: skipping own-file pair {} (monitoring it would cause a backup loop).",
+                                pair.source_file.display()
+                            ));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if new_config.pairs.is_empty() {
+                        logger.log(
+                            "Config hot-reload: no monitorable pairs in the new config; keeping the previous configuration.",
+                        );
+                    } else {
+                        let outcome =
+                            merge_reloaded_pairs(watch, &new_config.pairs, Instant::now());
+                        watch = outcome.watch;
+                        for pair in &outcome.added {
+                            logger.log(&format!(
+                                "Config hot-reload: added pair {} -> {}; watching now, initial sync follows.",
+                                pair.source_file.display(),
+                                pair.nas_folder.display()
+                            ));
+                        }
+                        for pair in &outcome.removed {
+                            logger.log(&format!(
+                                "Config hot-reload: removed pair {} -> {}; no longer watching (pending sync cancelled).",
+                                pair.source_file.display(),
+                                pair.nas_folder.display()
+                            ));
+                        }
+                        for pair in &outcome.changed {
+                            logger.log(&format!(
+                                "Config hot-reload: destination changed for {} -> {}; syncing to the new folder.",
+                                pair.source_file.display(),
+                                pair.nas_folder.display()
+                            ));
+                        }
+                        if new_config.language != config.language {
+                            logger.log(&format!(
+                                "Config hot-reload: language changed to {}.",
+                                new_config.language.as_str()
+                            ));
+                        }
+                        logger.set_max_bytes(new_config.log_rotate_bytes);
+                        config = new_config;
+                        logger.log(&format!(
+                            "Config hot-reload applied: {} pair(s) watching; min sync interval {}s, idle after {}s, idle check {}s.",
+                            watch.len(),
+                            config.min_sync_interval.as_secs(),
+                            config.idle_after.as_secs(),
+                            config.idle_check_interval.as_secs()
+                        ));
+                    }
+                }
+                ConfigReload::Invalid(reason) => {
+                    logger.log(&format!("Config hot-reload: {}", reason));
+                }
+                ConfigReload::Pending | ConfigReload::Unchanged => {}
+            }
+        }
+        for i in 0..watch.len() {
+            let pair = watch[i].pair.clone();
             let label = pair.source_file.display().to_string();
+
+            // Pair added by hot-reload: initial sync promptly
+            // (stability wait inside sync_one_file), throttle
+            // clock starts from this sync.
+            if watch[i].needs_initial_sync {
+                watch[i].needs_initial_sync = false;
+                logger.log(&format!("[{}] Initial sync for newly added pair.", label));
+                let prefix = watch[i].prefix.clone();
+                if sync_one_file(
+                    &logger,
+                    &pair.source_file,
+                    &prefix,
+                    &pair.nas_folder,
+                    false,
+                    config.max_bandwidth_mbps,
+                    config.verify_nas_hash,
+                ) {
+                    watch[i].state.last_sync = Some(Instant::now());
+                    watch[i].state.pending = false;
+                    watch[i].state.due_at = None;
+                } else {
+                    watch[i].state.pending = true;
+                    watch[i].state.due_at =
+                        Some(Instant::now() + retry_delay(config.min_sync_interval));
+                    logger.log(&format!(
+                        "[{}] Initial sync failed; retry in {}s.",
+                        label,
+                        retry_delay(config.min_sync_interval).as_secs()
+                    ));
+                }
+                watch[i].state.last_seen = signature(&pair.source_file).ok();
+                watch[i].state.adaptive = AdaptiveState::new(Instant::now());
+                continue;
+            }
 
             // Trailing / retry sync due? Fire it even with no new
             // change. sync_one_file re-checks stability first.
-            if states[i].pending {
-                if let Some(due) = states[i].due_at {
+            if watch[i].state.pending {
+                if let Some(due) = watch[i].state.due_at {
                     if now >= due {
                         logger.log(&format!(
                             "[{}] Throttled/coalesced sync firing now.",
@@ -4272,42 +4624,42 @@ fn main() {
                         if sync_one_file(
                             &logger,
                             &pair.source_file,
-                            &prefixes[i],
+                            &watch[i].prefix.clone(),
                             &pair.nas_folder,
                             false,
                             config.max_bandwidth_mbps,
                             config.verify_nas_hash,
                         ) {
-                            states[i].last_sync = Some(Instant::now());
-                            states[i].pending = false;
-                            states[i].pending_logged = false;
-                            states[i].due_at = None;
+                            watch[i].state.last_sync = Some(Instant::now());
+                            watch[i].state.pending = false;
+                            watch[i].state.pending_logged = false;
+                            watch[i].state.due_at = None;
                         } else {
                             // Failure does not reset the throttle
                             // window; retry after backoff.
-                            states[i].due_at =
-                                Some(Instant::now() + retry_delay(interval));
+                            watch[i].state.due_at =
+                                Some(Instant::now() + retry_delay(config.min_sync_interval));
                             logger.log(&format!(
                                 "[{}] Sync failed; retry in {}s.",
                                 label,
-                                retry_delay(interval).as_secs()
+                                retry_delay(config.min_sync_interval).as_secs()
                             ));
                         }
-                        states[i].last_seen = signature(&pair.source_file).ok();
+                        watch[i].state.last_seen = signature(&pair.source_file).ok();
                         continue;
                     }
                 }
             }
 
-            if !states[i].adaptive.due(Instant::now()) {
+            if !watch[i].state.adaptive.due(Instant::now()) {
                 continue;
             }
             match signature(&pair.source_file) {
                 Ok(sig) => {
-                    states[i].missing_reported = false;
-                    if Some(sig) == states[i].last_seen {
-                        if !states[i].pending
-                            && states[i].adaptive.on_no_change(
+                    watch[i].state.missing_reported = false;
+                    if Some(sig) == watch[i].state.last_seen {
+                        if !watch[i].state.pending
+                            && watch[i].state.adaptive.on_no_change(
                                 Instant::now(),
                                 config.idle_after,
                                 config.idle_check_interval,
@@ -4320,15 +4672,15 @@ fn main() {
                                 config.idle_check_interval.as_secs(),
                                 config.idle_check_interval.as_secs()
                             ));
-                        } else if states[i].pending {
+                        } else if watch[i].state.pending {
                             // Keep polling while a sync is pending.
-                            states[i].adaptive.next_check =
+                            watch[i].state.adaptive.next_check =
                                 Instant::now() + Duration::from_secs(POLL_SECONDS);
                         }
                     } else {
                         // Change detected: wake to Active (resetting
                         // the no-change timer), first wait for stability.
-                        let woke = states[i].adaptive.on_change(Instant::now());
+                        let woke = watch[i].state.adaptive.on_change(Instant::now());
                         if woke {
                             logger.log(&format!(
                                 "[{}] Change detected in Idle; waking to Active and syncing immediately after stability (throttle does not delay this sync).",
@@ -4338,15 +4690,15 @@ fn main() {
                             logger.log(&format!("[{}] Change detected, waiting for stability...", label));
                         }
                         if wait_stable(&logger, &pair.source_file, &label) {
-                            states[i].last_seen = signature(&pair.source_file).ok();
+                            watch[i].state.last_seen = signature(&pair.source_file).ok();
                             // First sync after Idle bypasses throttle.
                             let decision = if woke {
                                 ThrottleDecision::SyncNow
                             } else {
                                 throttle_decision(
-                                    states[i].last_sync,
+                                    watch[i].state.last_sync,
                                     Instant::now(),
-                                    interval,
+                                    config.min_sync_interval,
                                     true,
                                 )
                             };
@@ -4355,34 +4707,34 @@ fn main() {
                                     if sync_one_file(
                                         &logger,
                                         &pair.source_file,
-                                        &prefixes[i],
+                                        &watch[i].prefix.clone(),
                                         &pair.nas_folder,
                                         true,
                                         config.max_bandwidth_mbps,
                                         config.verify_nas_hash,
                                     ) {
-                                        states[i].last_sync = Some(Instant::now());
-                                        states[i].pending = false;
-                                        states[i].pending_logged = false;
-                                        states[i].due_at = None;
+                                        watch[i].state.last_sync = Some(Instant::now());
+                                        watch[i].state.pending = false;
+                                        watch[i].state.pending_logged = false;
+                                        watch[i].state.due_at = None;
                                     } else {
-                                        states[i].pending = true;
-                                        states[i].due_at = Some(
-                                            Instant::now() + retry_delay(interval),
+                                        watch[i].state.pending = true;
+                                        watch[i].state.due_at = Some(
+                                            Instant::now() + retry_delay(config.min_sync_interval),
                                         );
                                         logger.log(&format!(
                                             "[{}] Sync failed; retry in {}s.",
                                             label,
-                                            retry_delay(interval).as_secs()
+                                            retry_delay(config.min_sync_interval).as_secs()
                                         ));
                                     }
-                                    states[i].last_seen =
+                                    watch[i].state.last_seen =
                                         signature(&pair.source_file).ok();
                                 }
                                 ThrottleDecision::ScheduleAt(due) => {
-                                    states[i].pending = true;
-                                    states[i].due_at = Some(due);
-                                    if !states[i].pending_logged {
+                                    watch[i].state.pending = true;
+                                    watch[i].state.due_at = Some(due);
+                                    if !watch[i].state.pending_logged {
                                         let wait_secs =
                                             due.saturating_duration_since(Instant::now()).as_secs();
                                         let when = Local::now()
@@ -4393,21 +4745,21 @@ fn main() {
                                             when.format("%Y-%m-%d %H:%M:%S"),
                                             wait_secs
                                         ));
-                                        states[i].pending_logged = true;
+                                        watch[i].state.pending_logged = true;
                                     }
                                 }
                                 ThrottleDecision::Wait => {}
                             }
                         } else {
-                            states[i].pending = true;
-                            states[i].due_at =
-                                Some(Instant::now() + retry_delay(interval));
+                            watch[i].state.pending = true;
+                            watch[i].state.due_at =
+                                Some(Instant::now() + retry_delay(config.min_sync_interval));
                             logger.log(&format!(
                                 "[{}] File did not settle; pending sync will retry in {}s.",
                                 label,
-                                retry_delay(interval).as_secs()
+                                retry_delay(config.min_sync_interval).as_secs()
                             ));
-                            states[i].last_seen = signature(&pair.source_file).ok();
+                            watch[i].state.last_seen = signature(&pair.source_file).ok();
                         }
                     }
                 }
@@ -4415,15 +4767,15 @@ fn main() {
                     // SMB metadata can lag or error transiently:
                     // not stable / retry, never panic, never sync
                     // a partial file.
-                    if !states[i].missing_reported {
+                    if !watch[i].state.missing_reported {
                         logger.log(&format!(
                             "[{}] Source file missing or unreadable, waiting for it to reappear.",
                             label
                         ));
-                        states[i].missing_reported = true;
+                        watch[i].state.missing_reported = true;
                     }
-                    states[i].last_seen = None;
-                    states[i]
+                    watch[i].state.last_seen = None;
+                    watch[i].state
                         .adaptive
                         .on_error(Instant::now(), config.idle_check_interval);
                 }
@@ -4432,11 +4784,11 @@ fn main() {
     }
 
     logger.log("Shutdown requested (Ctrl+C); stopping watcher.");
-    for i in 0..config.pairs.len() {
-        if states[i].pending {
+    for i in 0..watch.len() {
+        if watch[i].state.pending {
             logger.log(&format!(
                 "Warning: exiting with a pending unsynced change for {} (not synced on exit).",
-                config.pairs[i].source_file.display()
+                watch[i].pair.source_file.display()
             ));
         }
     }
@@ -5321,7 +5673,7 @@ mod tests {
 
     #[test]
     fn release_version_is_short() {
-        assert_eq!(release_version(), "0.4");
+        assert_eq!(release_version(), "0.5");
     }
 
     fn pair(source: &str, nas: &str) -> Pair {
@@ -5750,6 +6102,197 @@ mod tests {
             .collect();
         // File Backup.fdb -> Backup; folder Backup -> Backup-2.
         assert_eq!(assign_prefixes(&sources), vec!["Backup", "Backup-2"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn watch_pair(source: &str, nas: &str, prefix: &str) -> WatchPair {
+        WatchPair {
+            pair: pair(source, nas),
+            prefix: prefix.to_string(),
+            state: PairState {
+                last_seen: None,
+                last_sync: None,
+                pending: false,
+                pending_logged: false,
+                due_at: None,
+                missing_reported: false,
+                adaptive: AdaptiveState::new(Instant::now()),
+            },
+            needs_initial_sync: false,
+        }
+    }
+
+    #[test]
+    fn hot_reload_merge_add_remove_change_preserves_unchanged_state() {
+        let now = Instant::now();
+        let last_sync = now - Duration::from_secs(300);
+        let due = now + Duration::from_secs(600);
+        let mut unchanged = watch_pair("/data/A.fdb", "/nas/A", "A");
+        unchanged.state.last_sync = Some(last_sync);
+        unchanged.state.pending = true;
+        unchanged.state.pending_logged = true;
+        unchanged.state.due_at = Some(due);
+        unchanged.state.adaptive.mode = Mode::Idle;
+        let mut removed = watch_pair("/data/B.fdb", "/nas/B", "B");
+        removed.state.pending = true;
+        removed.state.due_at = Some(now);
+        let changed = watch_pair("/data/C.fdb", "/nas/C-old", "C");
+        let outcome = merge_reloaded_pairs(
+            vec![unchanged, removed, changed],
+            &[
+                pair("/data/A.fdb", "/nas/A"),
+                pair("/data/C.fdb", "/nas/C-new"),
+                pair("/data/D.fdb", "/nas/D"),
+            ],
+            now,
+        );
+        assert_eq!(outcome.added, vec![pair("/data/D.fdb", "/nas/D")]);
+        assert_eq!(outcome.removed, vec![pair("/data/B.fdb", "/nas/B")]);
+        assert_eq!(outcome.changed, vec![pair("/data/C.fdb", "/nas/C-new")]);
+        assert_eq!(outcome.watch.len(), 3);
+        // Unchanged pair: throttle clock, pending schedule, and
+        // idle state all survive the reload (no duplicate sync).
+        let a = &outcome.watch[0];
+        assert_eq!(a.state.last_sync, Some(last_sync));
+        assert!(a.state.pending && a.state.pending_logged);
+        assert_eq!(a.state.due_at, Some(due));
+        assert_eq!(a.state.adaptive.mode, Mode::Idle);
+        assert!(!a.needs_initial_sync);
+        // Destination-changed pair: prompt sync to the new folder.
+        let c = &outcome.watch[1];
+        assert_eq!(c.pair.nas_folder, PathBuf::from("/nas/C-new"));
+        assert!(c.state.pending);
+        assert_eq!(c.state.due_at, Some(now));
+        // Added pair: initial sync scheduled; removed pair gone
+        // with its pending sync cancelled.
+        let d = &outcome.watch[2];
+        assert!(d.needs_initial_sync);
+        assert!(outcome
+            .watch
+            .iter()
+            .all(|w| w.pair.source_file != PathBuf::from("/data/B.fdb")));
+    }
+
+    #[test]
+    fn config_watcher_debounce_invalid_and_missing() {
+        let root = temp_root("config-watcher");
+        let config_path = root.join(CONFIG_FILE_NAME);
+        let one = Config {
+            pairs: vec![pair("/data/A.fdb", "/nas/A")],
+            ..default_config()
+        };
+        fs::write(&config_path, format_config(&one)).unwrap();
+        let mut watcher = ConfigWatcher::new(config_path.clone());
+        assert!(matches!(watcher.poll(), ConfigReload::Unchanged));
+
+        // Change seen once = Pending (debounce); stable on the
+        // second poll = Ready with the new pair.
+        let two = Config {
+            pairs: vec![pair("/data/A.fdb", "/nas/A"), pair("/data/B.fdb", "/nas/B")],
+            ..default_config()
+        };
+        fs::write(&config_path, format_config(&two)).unwrap();
+        assert!(matches!(watcher.poll(), ConfigReload::Pending));
+        match watcher.poll() {
+            ConfigReload::Ready(config) => assert_eq!(config.pairs.len(), 2),
+            _ => panic!("stable config change must reload"),
+        }
+        assert!(matches!(watcher.poll(), ConfigReload::Unchanged));
+
+        // Invalid config: reported once, previous config kept
+        // (no Ready), and not re-reported until it changes again.
+        fs::write(&config_path, "[A]\nSourceFile=/data/A.fdb\n").unwrap();
+        assert!(matches!(watcher.poll(), ConfigReload::Pending));
+        assert!(matches!(watcher.poll(), ConfigReload::Invalid(_)));
+        assert!(matches!(watcher.poll(), ConfigReload::Unchanged));
+
+        // Deleted config: Invalid once, pairs kept by caller.
+        fs::remove_file(&config_path).unwrap();
+        assert!(matches!(watcher.poll(), ConfigReload::Invalid(_)));
+        assert!(matches!(watcher.poll(), ConfigReload::Unchanged));
+
+        // Recreated with valid content: reloads again.
+        fs::write(&config_path, format_config(&one)).unwrap();
+        assert!(matches!(watcher.poll(), ConfigReload::Pending));
+        match watcher.poll() {
+            ConfigReload::Ready(config) => assert_eq!(config.pairs.len(), 1),
+            _ => panic!("recreated config must reload"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hot_reload_added_pair_syncs_without_restart_end_to_end() {
+        let root = temp_root("hot-reload-e2e");
+        let src_a = root.join("A.fdb");
+        let src_b = root.join("B.fdb");
+        fs::write(&src_a, b"alpha backup").unwrap();
+        fs::write(&src_b, b"bravo backup").unwrap();
+        let dest_a = root.join("dest-a");
+        let dest_b = root.join("dest-b");
+        fs::create_dir_all(&dest_a).unwrap();
+        fs::create_dir_all(&dest_b).unwrap();
+        let config_path = root.join(CONFIG_FILE_NAME);
+        let pair_a = Pair {
+            source_file: src_a.clone(),
+            nas_folder: dest_a.clone(),
+        };
+        let pair_b = Pair {
+            source_file: src_b.clone(),
+            nas_folder: dest_b.clone(),
+        };
+        let initial = Config {
+            pairs: vec![pair_a.clone()],
+            ..default_config()
+        };
+        fs::write(&config_path, format_config(&initial)).unwrap();
+        // Running instance state for pair A with a throttle clock.
+        let mut running = watch_pair(
+            &src_a.to_string_lossy(),
+            &dest_a.to_string_lossy(),
+            "A",
+        );
+        running.state.last_sync = Some(Instant::now());
+        let last_sync_a = running.state.last_sync;
+        let mut watcher = ConfigWatcher::new(config_path.clone());
+        assert!(matches!(watcher.poll(), ConfigReload::Unchanged));
+
+        // Settings window / hand edit adds pair B while running.
+        let updated = Config {
+            pairs: vec![pair_a.clone(), pair_b.clone()],
+            ..default_config()
+        };
+        fs::write(&config_path, format_config(&updated)).unwrap();
+        assert!(matches!(watcher.poll(), ConfigReload::Pending));
+        let reloaded = match watcher.poll() {
+            ConfigReload::Ready(config) => config,
+            _ => panic!("added pair config must hot-reload"),
+        };
+        let outcome = merge_reloaded_pairs(vec![running], &reloaded.pairs, Instant::now());
+        assert_eq!(outcome.added, vec![pair_b.clone()]);
+        assert_eq!(outcome.watch[0].state.last_sync, last_sync_a);
+        let added = &outcome.watch[1];
+        assert!(added.needs_initial_sync);
+
+        // The watch loop's initial-sync step for the added pair
+        // (already_stable=true here to keep the test fast; the
+        // loop passes false so the stability wait applies).
+        let logger = Logger::new(root.join("test.log"), LOG_MAX_BYTES);
+        assert!(sync_one_file(
+            &logger,
+            &added.pair.source_file,
+            &added.prefix,
+            &added.pair.nas_folder,
+            true,
+            0,
+            false
+        ));
+        let zips: Vec<PathBuf> = fs::read_dir(&dest_b)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|e| e == "zip").unwrap_or(false))
+            .collect();
+        assert_eq!(zips.len(), 1, "added pair synced without restart");
         let _ = fs::remove_dir_all(&root);
     }
 }

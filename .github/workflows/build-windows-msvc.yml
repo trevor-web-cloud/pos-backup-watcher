@@ -22,7 +22,7 @@ jobs:
         run: |
           $out = & .\target\x86_64-pc-windows-msvc\release\pos-backup-watcher.exe --version
           Write-Host $out
-          if ($out -notmatch "0\.4") { throw "Unexpected --version output: $out" }
+          if ($out -notmatch "0\.5") { throw "Unexpected --version output: $out" }
       - name: Build release (x86)
         run: cargo build --release --locked --target i686-pc-windows-msvc
       - name: Check x86 version output (WOW64)
@@ -30,7 +30,7 @@ jobs:
         run: |
           $out = & .\target\i686-pc-windows-msvc\release\pos-backup-watcher.exe --version
           Write-Host $out
-          if ($out -notmatch "0\.4") { throw "Unexpected x86 --version output: $out" }
+          if ($out -notmatch "0\.5") { throw "Unexpected x86 --version output: $out" }
       - name: Autostart schedule smoke test (install, verify on-demand run, uninstall)
         shell: pwsh
         run: |
@@ -71,10 +71,10 @@ jobs:
       - name: Upload exe (x64)
         uses: actions/upload-artifact@v4
         with:
-          name: pos-backup-watcher-0.4-msvc-crt-static
+          name: pos-backup-watcher-0.5-msvc-crt-static
           path: target/x86_64-pc-windows-msvc/release/pos-backup-watcher.exe
       - name: Upload exe (x86)
         uses: actions/upload-artifact@v4
         with:
-          name: pos-backup-watcher-0.4-msvc-crt-static-x86
+          name: pos-backup-watcher-0.5-msvc-crt-static-x86
           path: target/i686-pc-windows-msvc/release/pos-backup-watcher.exe
