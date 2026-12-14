@@ -151,7 +151,7 @@ is **Deflated** as before.
 2. Stream the file into a ZIP containing only the original file
    at the root under its exact name (Deflate, or Stored for
    already-compressed formats — see above), so a `.fdb` ZIP stays
-   directly readable by POS2000 FDB Stats. The whole backup (it can be ~424 MB) is never
+   directly readable by POS2000 FDB Stats. The whole backup file is never
    loaded into memory; the SHA-256 is streamed too.
 3. Write the ZIP to that file's NAS folder under a temporary name
    first, then rename it to `<FileStem>-YYYYMMDD-HHMMSS.zip`, so

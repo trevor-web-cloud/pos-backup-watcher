@@ -3519,10 +3519,10 @@ mod tests {
         let xml = autostart_task_xml(
             Path::new(r"C:\Program Files\POS Watcher\pos-backup-watcher.exe"),
             Path::new(r"C:\Program Files\POS Watcher"),
-            Some(r"PC01\trevor"),
+            Some(r"PC01\user"),
         );
         assert!(xml.contains("<LogonTrigger>"));
-        assert!(xml.contains(r"<UserId>PC01\trevor</UserId>"));
+        assert!(xml.contains(r"<UserId>PC01\user</UserId>"));
         assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
@@ -3668,7 +3668,7 @@ mod tests {
     fn verify_task_definition_pass_and_fail() {
         let exe = Path::new(r"C:\Program Files\POS Watcher\pos-backup-watcher.exe");
         let dir = Path::new(r"C:\Program Files\POS Watcher");
-        let xml = autostart_task_xml(exe, dir, Some(r"PC01\trevor"));
+        let xml = autostart_task_xml(exe, dir, Some(r"PC01\user"));
         let items = verify_task_definition(&xml, exe, dir);
         assert_eq!(items.len(), 5);
         assert!(items.iter().all(|item| item.pass), "{:?}", items);
