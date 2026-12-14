@@ -76,7 +76,8 @@ const UI_KEYS: &[&str] = &[
     "add_added", "add_cancelled", "add_save_fail", "open_log_ok",
     "open_log_fail", "lang_switched", "picker_files", "picker_add_files",
     "picker_folder_for", "own_skipped", "reselect_none_valid",
-    "btn_add_folder", "picker_folders", "nested_skipped",
+    "btn_add_folder", "picker_folders", "nested_skipped", "pairs_count",
+    "pairs_list", "resident_running",
 ];
 
 /// Localized settings-window / picker string. Templates use {}
@@ -120,9 +121,9 @@ fn ui_text(lang: Lang, key: &str) -> &'static str {
         ("btn_close", Lang::ZhTw) => "關閉",
         ("btn_close", Lang::En) => "Close",
         ("btn_close", Lang::De) => "Schließen",
-        ("result_initial", Lang::ZhTw) => "按「安裝開機自動啟動」後，登入 Windows 即自動常駐監控備份。\r\n按「測試排程」可立即驗證排程定義並試跑一次。\r\n不同資料夾的檔案可用「新增一組備份檔與資料夾」逐組加入，不會覆蓋既有設定。",
-        ("result_initial", Lang::En) => "After installing autostart, backup monitoring runs resident from Windows logon.\r\nUse \"Test schedule\" to verify the task definition and test-run it once.\r\nFiles in different folders can be added group by group with \"Add a backup file and folder\" without replacing existing settings.",
-        ("result_initial", Lang::De) => "Nach der Autostart-Installation läuft die Sicherungsüberwachung ab der Windows-Anmeldung resident.\r\nMit \"Zeitplan testen\" wird die Aufgabe geprüft und einmal testweise ausgeführt.\r\nDateien in verschiedenen Ordnern können mit \"Sicherungsdatei und Ordner hinzufügen\" gruppenweise ergänzt werden, ohne vorhandene Einstellungen zu ersetzen.",
+        ("result_initial", Lang::ZhTw) => "按「安裝開機自動啟動」後，登入 Windows 即自動常駐監控備份。\r\n按「測試排程」可立即驗證排程定義並試跑一次。\r\n不同資料夾的檔案可用「新增一組備份檔與資料夾」逐組加入，不會覆蓋既有設定。\r\n關閉此視窗即開始監控備份。",
+        ("result_initial", Lang::En) => "After installing autostart, backup monitoring runs resident from Windows logon.\r\nUse \"Test schedule\" to verify the task definition and test-run it once.\r\nFiles in different folders can be added group by group with \"Add a backup file and folder\" without replacing existing settings.\r\nClose this window to start watching.",
+        ("result_initial", Lang::De) => "Nach der Autostart-Installation läuft die Sicherungsüberwachung ab der Windows-Anmeldung resident.\r\nMit \"Zeitplan testen\" wird die Aufgabe geprüft und einmal testweise ausgeführt.\r\nDateien in verschiedenen Ordnern können mit \"Sicherungsdatei und Ordner hinzufügen\" gruppenweise ergänzt werden, ohne vorhandene Einstellungen zu ersetzen.\r\nFenster schließen, um die Überwachung zu starten.",
         ("installing", Lang::ZhTw) => "安裝中…",
         ("installing", Lang::En) => "Installing…",
         ("installing", Lang::De) => "Installation läuft…",
@@ -210,6 +211,15 @@ fn ui_text(lang: Lang, key: &str) -> &'static str {
         ("nested_skipped", Lang::ZhTw) => "已略過（目的地不可在來源資料夾內、來源也不可在目的地內，會備份到自己的輸出）：{} -> {}",
         ("nested_skipped", Lang::En) => "Skipped (destination must not be inside the source folder, nor the source inside the destination; it would back up its own output): {} -> {}",
         ("nested_skipped", Lang::De) => "Übersprungen (Ziel darf nicht im Quellordner liegen und Quelle nicht im Ziel; sonst würde die eigene Ausgabe gesichert): {} -> {}",
+        ("pairs_count", Lang::ZhTw) => "已設定 {} 組備份",
+        ("pairs_count", Lang::En) => "{} backup pair(s) configured",
+        ("pairs_count", Lang::De) => "{} Sicherungspaar(e) konfiguriert",
+        ("pairs_list", Lang::ZhTw) => "目前設定的備份（關閉此視窗即開始監控）：",
+        ("pairs_list", Lang::En) => "Configured backups (close this window to start watching):",
+        ("pairs_list", Lang::De) => "Konfigurierte Sicherungen (Fenster schließen, um die Überwachung zu starten):",
+        ("resident_running", Lang::ZhTw) => "注意：監控程式已在背景常駐執行。此視窗可新增／修改設定，關閉後不會啟動第二份監控；新設定於常駐程式下次啟動（重新登入或重跑排程）時生效。",
+        ("resident_running", Lang::En) => "Note: the watcher is already resident in the background. You can add/change settings here; closing this window will not start a second watcher. New settings take effect when the resident instance next starts (sign in again or re-run the task).",
+        ("resident_running", Lang::De) => "Hinweis: Die Überwachung läuft bereits resident im Hintergrund. Einstellungen können hier ergänzt/geändert werden; beim Schließen wird keine zweite Überwachung gestartet. Neue Einstellungen gelten ab dem nächsten Start der residenten Instanz (erneut anmelden oder Aufgabe erneut ausführen).",
         _ => "",
     }
 }
@@ -2000,6 +2010,7 @@ struct CliArgs {
     add: bool,
     add_folder: bool,
     background: bool,
+    watch: bool,
     autostart: Option<AutostartAction>,
     verify_autostart: bool,
     settings: bool,
@@ -2018,6 +2029,7 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<CliArgs, String> {
             "--add" => parsed.add = true,
             "--add-folder" => parsed.add_folder = true,
             "--background" => parsed.background = true,
+            "--watch" => parsed.watch = true,
             "--install-autostart" => parsed.autostart = Some(AutostartAction::Install),
             "--uninstall-autostart" => parsed.autostart = Some(AutostartAction::Uninstall),
             "--autostart-status" => parsed.autostart = Some(AutostartAction::Status),
@@ -2029,6 +2041,82 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<CliArgs, String> {
         }
     }
     Ok(parsed)
+}
+
+/// How this launch proceeds (0.4, pure and unit-tested). A plain
+/// interactive launch (double-click, no flags) always opens the
+/// settings window first — first run after the picker flow, later
+/// runs directly — so files/folders can be added on every launch;
+/// closing the window starts watch mode. --background (logon task)
+/// and --watch skip the window and watch immediately. Management,
+/// append, settings-only, and --once flags keep their semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Management,
+    Append,
+    SettingsOnly,
+    Once,
+    Configure,
+    FirstRunSelect,
+    SettingsThenWatch,
+    WatchDirect,
+}
+
+fn decide_launch(cli: &CliArgs, has_config: bool, interactive: bool) -> LaunchMode {
+    if cli.help || cli.version || cli.autostart.is_some() || cli.verify_autostart {
+        LaunchMode::Management
+    } else if cli.add || cli.add_folder {
+        LaunchMode::Append
+    } else if cli.settings {
+        LaunchMode::SettingsOnly
+    } else if cli.once {
+        LaunchMode::Once
+    } else if cli.configure {
+        LaunchMode::Configure
+    } else if cli.background || cli.watch || !interactive {
+        LaunchMode::WatchDirect
+    } else if has_config {
+        LaunchMode::SettingsThenWatch
+    } else {
+        LaunchMode::FirstRunSelect
+    }
+}
+
+/// After the settings window closes on an interactive launch:
+/// start watching, unless a resident instance already holds the
+/// single-instance guard (then exit without a second watcher).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterSettings {
+    StartWatch,
+    ExitResidentRunning,
+}
+
+fn after_settings_decision(resident_running: bool) -> AfterSettings {
+    if resident_running {
+        AfterSettings::ExitResidentRunning
+    } else {
+        AfterSettings::StartWatch
+    }
+}
+
+/// Probe (without holding) whether a resident watcher already
+/// holds the single-instance guard, so a second double-click can
+/// still open the settings window and warn that changes apply at
+/// the resident instance's next start. The guard is acquired and
+/// immediately dropped; the authoritative check happens again
+/// before watch mode starts.
+fn resident_running(dir: &Path, logger: &Logger) -> bool {
+    match acquire_single_instance(dir) {
+        Ok(Some(_guard)) => false,
+        Ok(None) => true,
+        Err(e) => {
+            logger.log(&format!(
+                "Single-instance probe failed ({}); assuming no resident instance.",
+                e
+            ));
+            false
+        }
+    }
 }
 
 /// Parse the first-run autostart prompt answer. Empty (just Enter),
@@ -2865,18 +2953,37 @@ fn verify_autostart_report(logger: &Logger, _dir: &Path) -> (bool, Vec<String>) 
 }
 
 // ---------------------------------------------------------------------
-// Settings window (--settings, Windows): buttons for autostart
+// Settings window (--settings and every interactive launch,
+// Windows): buttons for autostart
 // install / remove / test, re-selecting backup files and folders,
 // and opening the log folder. Raw Win32 via windows-sys, following
-// the pos-fdb-stats gui.rs patterns. The window never starts watch
-// mode; closing it exits cleanly. Console flags remain for
+// the pos-fdb-stats gui.rs patterns. On an interactive launch
+// closing it starts watch mode (unless a resident instance is
+// already running); with --settings closing exits cleanly.
+// Console flags remain for
 // scripting and share the same install/uninstall/verify code.
 // ---------------------------------------------------------------------
 
 #[cfg(not(windows))]
-fn show_settings_window(logger: &Logger, _dir: &Path, _config_path: &Path) {
+fn show_settings_window(
+    logger: &Logger,
+    _dir: &Path,
+    _config_path: &Path,
+    _resident_running: bool,
+) {
     logger.log("Settings window is only available on Windows.");
     println!("Settings window is only available on Windows.");
+}
+
+/// Configured pairs for the settings window summary (count in the
+/// status area, list in the result area). Read fresh from the
+/// config file so appends/re-selections show immediately.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn configured_pairs(config_path: &Path) -> Vec<Pair> {
+    fs::read_to_string(config_path)
+        .ok()
+        .map(|text| parse_config(&text).0.pairs)
+        .unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -2915,6 +3022,7 @@ mod settings_window {
         result: HWND,
         buttons: Vec<(usize, HWND)>,
         lang: Lang,
+        resident_running: bool,
     }
 
     thread_local! {
@@ -2984,9 +3092,14 @@ mod settings_window {
     }
 
     unsafe fn refresh_status() {
-        let Some((logger_ptr, status, lang)) =
-            with_state(|state| (state.logger, state.status, state.lang))
-        else {
+        let Some((logger_ptr, status, lang, config_path)) = with_state(|state| {
+            (
+                state.logger,
+                state.status,
+                state.lang,
+                state.config_path.clone(),
+            )
+        }) else {
             return;
         };
         // SAFETY: logger pointer valid for the window's lifetime
@@ -3001,6 +3114,12 @@ mod settings_window {
             None => ui_text(lang, "status_not_installed")
                 .replacen("{}", AUTOSTART_TASK_NAME, 1),
         };
+        let pairs = configured_pairs(&config_path);
+        let text = format!(
+            "{}\r\n{}",
+            text,
+            ui_text(lang, "pairs_count").replacen("{}", &pairs.len().to_string(), 1)
+        );
         set_text(status, &text);
     }
 
@@ -3332,7 +3451,7 @@ mod settings_window {
                     ui_text(lang, "status_querying"),
                     0, // SS_LEFT
                     0,
-                    (20, 16, 540, 64),
+                    (20, 16, 540, 80),
                 );
                 let mut buttons = Vec::new();
                 let label_ids: [usize; 7] = [
@@ -3345,7 +3464,7 @@ mod settings_window {
                     BTN_OPEN_LOG,
                 ];
                 for (index, id) in label_ids.iter().enumerate() {
-                    let y = 92 + (index as i32) * 44;
+                    let y = 108 + (index as i32) * 42;
                     let label = button_label_key(*id)
                         .map(|key| ui_text(lang, key))
                         .unwrap_or("");
@@ -3369,7 +3488,7 @@ mod settings_window {
                         ui_text(lang, "btn_close"),
                         BS_PUSHBUTTON as u32 | WS_TABSTOP,
                         BTN_CLOSE,
-                        (440, 92, 120, 36),
+                        (440, 108, 120, 36),
                     ),
                 ));
                 // Language switch: native names, always readable
@@ -3390,14 +3509,36 @@ mod settings_window {
                             label,
                             BS_PUSHBUTTON as u32 | WS_TABSTOP,
                             *id,
-                            (440, 140 + (index as i32) * 40, 120, 32),
+                            (440, 156 + (index as i32) * 40, 120, 32),
                         ),
                     ));
                 }
+                let (config_path, resident) = with_state(|state| {
+                    (state.config_path.clone(), state.resident_running)
+                })
+                .unwrap_or_default();
+                let pairs = configured_pairs(&config_path);
+                let mut initial = String::new();
+                if resident {
+                    initial.push_str(ui_text(lang, "resident_running"));
+                    initial.push_str("\r\n\r\n");
+                }
+                if !pairs.is_empty() {
+                    initial.push_str(ui_text(lang, "pairs_list"));
+                    for pair in &pairs {
+                        initial.push_str(&format!(
+                            "\r\n{} -> {}",
+                            pair.source_file.display(),
+                            pair.nas_folder.display()
+                        ));
+                    }
+                    initial.push_str("\r\n\r\n");
+                }
+                initial.push_str(ui_text(lang, "result_initial"));
                 let result = control(
                     hwnd,
                     "EDIT",
-                    ui_text(lang, "result_initial"),
+                    &initial,
                     ES_MULTILINE as u32
                         | ES_READONLY as u32
                         | WS_VSCROLL
@@ -3432,7 +3573,12 @@ mod settings_window {
         }
     }
 
-    pub(super) fn show(logger: &Logger, dir: &Path, config_path: &Path) {
+    pub(super) fn show(
+        logger: &Logger,
+        dir: &Path,
+        config_path: &Path,
+        resident_running: bool,
+    ) {
         let lang = fs::read_to_string(config_path)
             .ok()
             .map(|text| parse_config(&text).0.language)
@@ -3446,6 +3592,7 @@ mod settings_window {
                 result: null_mut(),
                 buttons: Vec::new(),
                 lang,
+                resident_running,
             });
         });
         // SAFETY: standard Win32 window creation and message loop.
@@ -3516,8 +3663,13 @@ mod settings_window {
 }
 
 #[cfg(windows)]
-fn show_settings_window(logger: &Logger, dir: &Path, config_path: &Path) {
-    settings_window::show(logger, dir, config_path);
+fn show_settings_window(
+    logger: &Logger,
+    dir: &Path,
+    config_path: &Path,
+    resident_running: bool,
+) {
+    settings_window::show(logger, dir, config_path, resident_running);
 }
 
 fn print_help() {
@@ -3533,7 +3685,12 @@ fn print_help() {
          On first run (or with --configure) native dialogs ask for the\n\
          backup file(s) (multi-select), then one NAS folder dialog per\n         file; the choice\n\
          is saved to\n\
-         {} next to the executable.\n\
+         {} next to the executable. Every interactive launch\n\
+         (plain double-click, no flags) opens the settings window\n\
+         first, whether a config already exists or not, so files\n\
+         and folders can be added on later runs too; closing the\n\
+         window starts watching. --background (logon task) and\n\
+         --watch skip the settings window and watch immediately.\n\
          \n\
          Resident from boot: --install-autostart registers a Windows\n\
          Task Scheduler task that starts this program with --background\n\
@@ -3542,7 +3699,8 @@ fn print_help() {
          offers to install it. Watch mode is single-instance.\n\
          \n\
          Usage:\n\
-         \x20 pos-backup-watcher [--once] [--configure] [--add] [--background]\n\
+         \x20 pos-backup-watcher [--once] [--configure] [--add] [--add-folder]\n\
+         \x20                   [--background] [--watch]\n\
          \x20 pos-backup-watcher --install-autostart\n\
          \x20 pos-backup-watcher --uninstall-autostart\n\
          \x20 pos-backup-watcher --autostart-status\n\
@@ -3560,15 +3718,19 @@ fn print_help() {
          \x20 --add-folder Append folder backup pair(s): whole folder tree\n\
          \x20              zipped with relative paths, same retention\n\
          \x20 --background Hide the console window (used by the logon task);\n\
+         \x20              skip the settings window, watch immediately;\n\
          \x20              logging to the log file continues\n\
+         \x20 --watch      Skip the settings window and watch immediately\n\
+         \x20              (scripted/manual console runs)\n\
          \x20 --install-autostart    Create/replace the logon task and exit\n\
          \x20 --uninstall-autostart  Delete the logon task and exit\n\
          \x20 --autostart-status     Report whether the logon task exists\n\
          \x20 --verify-autostart     Verify the logon task definition and\n\
          \x20                        test-run it on demand (PASS/FAIL per item)\n\
-         \x20 --settings             Open the settings window (autostart\n\
-         \x20                        install/remove/test buttons; UI language\n\
-         \x20                        zh-TW/en/de, saved as Language= in config)\n\
+         \x20 --settings             Open only the settings window and exit\n\
+         \x20                        when it closes (autostart install/remove/\n\
+         \x20                        test, add pairs; UI language zh-TW/en/de,\n\
+         \x20                        saved as Language= in config)\n\
          \x20 --help       Show this help\n\
          \x20 --version    Show version",
         release_version(),
@@ -3702,13 +3864,57 @@ fn main() {
         }
     }
     if cli.settings {
-        show_settings_window(&logger, &dir, &config_path);
+        let resident = resident_running(&dir, &logger);
+        logger.log(&format!(
+            "Opening settings window (--settings; resident instance running: {}).",
+            resident
+        ));
+        show_settings_window(&logger, &dir, &config_path, resident);
         return;
     }
     let saved = saved.filter(|c| !c.pairs.is_empty());
     let need_select = configure || saved.is_none();
+    let interactive = io::IsTerminal::is_terminal(&io::stdin());
+    let launch_mode = decide_launch(&cli, saved.is_some(), interactive);
 
-    let mut config = if need_select {
+    let mut config = if launch_mode == LaunchMode::SettingsThenWatch {
+        // Interactive launch with an existing config (0.4): open
+        // the settings window first so pairs can be added/changed
+        // on every double-click, then reload the config and watch.
+        // If a resident instance is already running, the window
+        // still opens (with a notice); after it closes, the
+        // single-instance check below exits without a second
+        // watcher and changes apply at the resident's next start.
+        let existing = saved.clone().unwrap_or_else(|| unreachable!());
+        let resident = resident_running(&dir, &logger);
+        logger.log(&format!(
+            "Opening settings window (interactive launch; {} configured pair(s); resident instance running: {}). Close the window to start watching.",
+            existing.pairs.len(),
+            resident
+        ));
+        show_settings_window(&logger, &dir, &config_path, resident);
+        match fs::read_to_string(&config_path)
+            .ok()
+            .map(|text| parse_config(&text))
+        {
+            Some((reloaded, errors)) if !reloaded.pairs.is_empty() => {
+                for error in &errors {
+                    logger.log(&format!("Config error: {}", error));
+                }
+                logger.log(&format!(
+                    "Settings window closed; {} configured pair(s) loaded.",
+                    reloaded.pairs.len()
+                ));
+                reloaded
+            }
+            _ => {
+                logger.log(
+                    "No configured pairs after the settings window; exiting.",
+                );
+                std::process::exit(1);
+            }
+        }
+    } else if need_select {
         logger.log("Opening selection dialogs (backup file(s), then one NAS folder per file)...");
         let own = own_files(&dir, &config_path);
         match select_paths(saved.as_ref(), &own) {
@@ -3764,11 +3970,18 @@ fn main() {
                 // silently. The console prompt below is only the
                 // non-Windows fallback.
                 #[cfg(windows)]
-                if config_saved && !once && io::IsTerminal::is_terminal(&io::stdin()) {
-                    logger.log(
-                        "Opening settings window: click \u{5b89}\u{88dd}\u{958b}\u{6a5f}\u{81ea}\u{52d5}\u{555f}\u{52d5} to run resident from Windows logon, or close the window to skip.",
-                    );
-                    show_settings_window(&logger, &dir, &config_path);
+                if config_saved
+                    && !once
+                    && !cli.background
+                    && !cli.watch
+                    && io::IsTerminal::is_terminal(&io::stdin())
+                {
+                    let resident = resident_running(&dir, &logger);
+                    logger.log(&format!(
+                        "Opening settings window: click \u{5b89}\u{88dd}\u{958b}\u{6a5f}\u{81ea}\u{52d5}\u{555f}\u{52d5} to run resident from Windows logon, or close the window to start watching (resident instance running: {}).",
+                        resident
+                    ));
+                    show_settings_window(&logger, &dir, &config_path, resident);
                 }
                 #[cfg(not(windows))]
                 if config_saved && !once && io::IsTerminal::is_terminal(&io::stdin()) {
@@ -3792,7 +4005,15 @@ fn main() {
                         }
                     }
                 }
-                selected
+                // The settings window may have appended pairs;
+                // reload so watch mode uses the final config.
+                match fs::read_to_string(&config_path)
+                    .ok()
+                    .map(|text| parse_config(&text).0)
+                {
+                    Some(reloaded) if !reloaded.pairs.is_empty() => reloaded,
+                    _ => selected,
+                }
             }
             None => {
                 #[cfg(windows)]
@@ -3895,29 +4116,38 @@ fn main() {
     // Single-instance protection for watch mode: the logon task
     // (IgnoreNew) plus this mutex/lock guarantee one resident
     // watcher, so two instances never sync or clean up against
-    // each other. --once, --configure, and the autostart
-    // management flags (exited above) bypass the check. The guard
+    // each other. --once and the management/append/settings flags
+    // (exited above) bypass the check; an interactive launch that
+    // opened the settings window while a resident instance runs
+    // reaches here and exits without a second watcher. The guard
     // is held until main returns.
-    let _single_instance_guard = if configure {
-        None
-    } else {
-        match acquire_single_instance(&dir) {
-            Ok(Some(guard)) => Some(guard),
-            Ok(None) => {
-                logger.log(
-                    "Another pos-backup-watcher instance is already running; exiting without syncing.",
-                );
-                return;
-            }
-            Err(e) => {
-                logger.log(&format!(
-                    "Single-instance check failed ({}); continuing without it.",
-                    e
-                ));
-                None
-            }
+    let _single_instance_guard = match acquire_single_instance(&dir) {
+        Ok(Some(guard)) => {
+            debug_assert_eq!(
+                after_settings_decision(false),
+                AfterSettings::StartWatch
+            );
+            Some(guard)
+        }
+        Ok(None) => {
+            debug_assert_eq!(
+                after_settings_decision(true),
+                AfterSettings::ExitResidentRunning
+            );
+            logger.log(
+                "Another pos-backup-watcher instance is already running (resident watcher); exiting without starting a second watcher. Settings changes take effect when the resident instance next starts (sign in again or re-run the task).",
+            );
+            return;
+        }
+        Err(e) => {
+            logger.log(&format!(
+                "Single-instance check failed ({}); continuing without it.",
+                e
+            ));
+            None
         }
     };
+    let _ = configure;
 
     if cli.background {
         logger.log(
@@ -4804,6 +5034,82 @@ mod tests {
     }
 
     #[test]
+    fn launch_mode_decision_matrix() {
+        let parse = |args: &[&str]| {
+            parse_args(args.iter().map(|a| a.to_string())).unwrap()
+        };
+        // Plain interactive launch: settings first whether or not
+        // a config already exists (0.4 fix: second run must not go
+        // straight into watching with no way to add pairs).
+        assert_eq!(
+            decide_launch(&parse(&[]), true, true),
+            LaunchMode::SettingsThenWatch
+        );
+        assert_eq!(
+            decide_launch(&parse(&[]), false, true),
+            LaunchMode::FirstRunSelect
+        );
+        // --background (logon task) and --watch skip the window.
+        assert_eq!(
+            decide_launch(&parse(&["--background"]), true, true),
+            LaunchMode::WatchDirect
+        );
+        assert_eq!(
+            decide_launch(&parse(&["--watch"]), true, true),
+            LaunchMode::WatchDirect
+        );
+        assert!(parse(&["--watch"]).watch);
+        // Non-interactive stdin (scripts) never blocks on a window.
+        assert_eq!(
+            decide_launch(&parse(&[]), true, false),
+            LaunchMode::WatchDirect
+        );
+        // Existing flag semantics unchanged.
+        assert_eq!(
+            decide_launch(&parse(&["--once"]), true, true),
+            LaunchMode::Once
+        );
+        assert_eq!(
+            decide_launch(&parse(&["--configure"]), true, true),
+            LaunchMode::Configure
+        );
+        assert_eq!(
+            decide_launch(&parse(&["--add"]), true, true),
+            LaunchMode::Append
+        );
+        assert_eq!(
+            decide_launch(&parse(&["--add-folder"]), true, true),
+            LaunchMode::Append
+        );
+        assert_eq!(
+            decide_launch(&parse(&["--settings"]), true, true),
+            LaunchMode::SettingsOnly
+        );
+        assert_eq!(
+            decide_launch(&parse(&["--install-autostart"]), true, true),
+            LaunchMode::Management
+        );
+        assert_eq!(
+            decide_launch(&parse(&["--verify-autostart"]), true, true),
+            LaunchMode::Management
+        );
+    }
+
+    #[test]
+    fn after_settings_second_instance_exits_without_watching() {
+        // Resident already running: settings window still opens,
+        // closing it exits instead of starting a second watcher.
+        assert_eq!(
+            after_settings_decision(true),
+            AfterSettings::ExitResidentRunning
+        );
+        assert_eq!(
+            after_settings_decision(false),
+            AfterSettings::StartWatch
+        );
+    }
+
+    #[test]
     fn single_instance_second_acquire_is_refused() {
         // Unique mutex name / temp dir so the test never collides
         // with a real resident watcher.
@@ -5015,7 +5321,7 @@ mod tests {
 
     #[test]
     fn release_version_is_short() {
-        assert_eq!(release_version(), "0.3");
+        assert_eq!(release_version(), "0.4");
     }
 
     fn pair(source: &str, nas: &str) -> Pair {

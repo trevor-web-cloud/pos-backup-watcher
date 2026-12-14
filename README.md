@@ -1,4 +1,4 @@
-# POS Backup Watcher 0.3 (Rust)
+# POS Backup Watcher 0.4 (Rust)
 
 A single-executable resident watcher for **two or more files of
 any type** — POS2000 database backups (`.fdb`), documents,
@@ -15,7 +15,12 @@ failing never blocks the others. If two source files share the
 same stem (same name in different folders), their ZIP prefixes are
 disambiguated in config order (`Backup`, `Backup-2`, ...) with a
 logged warning, so their ZIPs and retention never collide.
-Version 0.3 adds: append mode (the settings window's
+Version 0.4 fixes the launch behaviour: every interactive launch
+(plain double-click, no flags) opens the settings window first,
+whether a config already exists or not, so new files/folders can
+be added on later runs too; closing the window starts watching.
+`--background` (logon task) and the new `--watch` flag skip the
+window and watch immediately. Version 0.3 added: append mode (the settings window's
 **新增一組備份檔與資料夾** button and the `--add` flag append new
 pairs without replacing existing ones, so files in different
 folders can be added group by group); **folder backup**
@@ -38,7 +43,7 @@ optimisation).
 ## Usage
 
 ```
-pos-backup-watcher [--once] [--configure] [--add] [--add-folder] [--background]
+pos-backup-watcher [--once] [--configure] [--add] [--add-folder] [--background] [--watch]
 pos-backup-watcher --settings
 pos-backup-watcher --install-autostart
 pos-backup-watcher --uninstall-autostart
@@ -55,8 +60,8 @@ pos-backup-watcher --version
   selected file** asks for that file's NAS destination folder
   (the dialog title names the file, e.g. "Select the NAS folder
   for BackupA.fdb"). The pairs are saved to
-  `pos-backup-watcher.config.txt` next to the executable; later
-  runs reuse them without dialogs. Cancelling any dialog aborts
+  `pos-backup-watcher.config.txt` next to the executable.
+  Cancelling any dialog aborts
   configuration without writing a partial config. When
   reconfiguring, each folder dialog is pre-filled with that file's
   previously configured folder.
@@ -76,14 +81,29 @@ pos-backup-watcher --version
   dialog aborts the append and leaves the config untouched. With
   no config yet, append behaves like first-run configuration.
   Hand-editing the config file (below) also still works.
+- **Every interactive launch opens the settings window first
+  (0.4):** double-clicking the exe (no flags) always shows the
+  settings window — on first run after the picker flow, on later
+  runs directly, showing autostart status, the configured pair
+  count/list, and all buttons （安裝/移除自動啟動、測試排程、
+  重新選擇、新增一組、新增資料夾備份、開啟 log 資料夾、語言
+  切換）. Add files/folders there on any run; **closing the
+  window starts watching** with the updated config (startup sync,
+  then poll every 5 seconds, re-sync only what changed; stop
+  with Ctrl+C). If a resident instance is already running, the
+  window still opens with a notice; closing it exits without
+  starting a second watcher, and added pairs take effect when
+  the resident instance next starts (sign in again or re-run
+  the task).
+- **`--watch`** skips the settings window and watches
+  immediately (scripted/manual console runs); **`--background`**
+  does the same and hides the console (used by the logon task).
 - **`--once`** syncs every configured pair once and exits (exit
   code 0 only if every pair succeeded).
-- With no arguments it syncs every pair once at startup, then
-  polls all files every 5 seconds and re-syncs only the file that
-  changed. Stop it with Ctrl+C. Watch mode is **single-instance**:
-  a second copy logs that an instance is already running and exits
-  without syncing (`--once`, `--configure`, `--add`, and the autostart
-  management flags bypass the check).
+- Watch mode is **single-instance**: a second watcher never
+  syncs against the resident one (`--once`, `--add`,
+  `--add-folder`, `--settings`, and the autostart management
+  flags bypass the check).
 - **Folder backup (0.3):** click **新增資料夾備份** in the
   settings window (or run `--add-folder`), pick the folder(s) to
   back up, then each folder's NAS destination. Each sync writes
@@ -131,7 +151,8 @@ pos-backup-watcher --version
 The watcher is designed to run resident from the moment you sign
 in to Windows, built into the software rather than set up by hand:
 
-- **Settings window (`--settings`)** with buttons (zh-TW labels):
+- **Settings window** (every interactive launch, or `--settings`
+  for window-only) with buttons (zh-TW labels):
   **安裝開機自動啟動** (install autostart), **移除自動啟動**
   (remove autostart), **測試排程** (test the schedule, PASS/FAIL
   per item), **重新選擇備份檔與資料夾** (re-pick files/folders,
@@ -141,10 +162,12 @@ in to Windows, built into the software rather than set up by hand:
   資料夾** (open the log folder), 關閉 (close), and the
   繁體中文 / English / Deutsch language switch buttons. The
   window shows the current autostart status (installed or not,
-  task name, exe path), refreshed after every action, and never
-  starts watch mode itself. After first-run configuration is
-  saved, this window opens so you click install yourself —
-  autostart is never installed silently.
+  task name, exe path) and the configured pair count/list,
+  refreshed after every action. On an interactive launch,
+  closing it starts watch mode; with `--settings`, closing it
+  exits. After first-run configuration is saved, this window
+  opens so you click install yourself — autostart is never
+  installed silently.
 - **Console equivalents** for scripting: `--install-autostart`,
   `--uninstall-autostart` (idempotent; never touches config, log,
   or backups), `--autostart-status`, and `--verify-autostart`.
