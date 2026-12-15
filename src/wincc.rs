@@ -581,16 +581,62 @@ fn pack(src: &Path, dest: &Path, names: &[&str]) -> Result<String> {
     }
     Ok(sha256(dest)?)
 }
+#[cfg(test)]
 fn fingerprint_name(db: &str, hash: &str) -> String {
     format!("{}--{}.zip", db, hash)
 }
+/// Published name (0.8.3): identity (db + content hash) plus the
+/// local export/pack completion time, so the filename itself
+/// shows when the ZIP was produced:
+/// `<db>--<sha256>-YYYYMMDD-HHMMSS.zip`.
+fn fingerprint_name_at(db: &str, hash: &str, when: chrono::DateTime<chrono::Local>) -> String {
+    format!("{}--{}-{}.zip", db, hash, when.format("%Y%m%d-%H%M%S"))
+}
+fn valid_name_stamp(stamp: &str) -> bool {
+    let b = stamp.as_bytes();
+    if b.len() != 15 || b[8] != b'-' {
+        return false;
+    }
+    let digits = |r: std::ops::Range<usize>| {
+        stamp.get(r).is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit()))
+    };
+    if !(digits(0..8) && digits(9..15)) {
+        return false;
+    }
+    let num = |r: std::ops::Range<usize>| stamp[r].parse::<u32>().unwrap_or(99);
+    (1..=12).contains(&num(4..6))
+        && (1..=31).contains(&num(6..8))
+        && num(9..11) <= 23
+        && num(11..13) <= 59
+        && num(13..15) <= 60
+}
+/// Identity is db + content hash. Accepts both the old
+/// `<db>--<hash>.zip` and the 0.8.3
+/// `<db>--<hash>-YYYYMMDD-HHMMSS.zip`; the timestamp is display
+/// metadata, never part of the identity.
 fn queued_parts(name: &str) -> Option<(&str, &str)> {
-    let (db, h) = name.strip_suffix(".zip")?.split_once("--")?;
-    (valid_db(db)
-        && h.len() == 64
-        && h.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
-    .then_some((db, h))
+    let (db, rest) = name.strip_suffix(".zip")?.split_once("--")?;
+    let hash = if rest.len() == 64 {
+        rest
+    } else if rest.len() == 64 + 16 && rest.as_bytes()[64] == b'-' {
+        if !valid_name_stamp(&rest[65..]) {
+            return None;
+        }
+        &rest[..64]
+    } else {
+        return None;
+    };
+    (valid_db(db) && lower_sha(hash)).then_some((db, hash))
+}
+/// Existing file in `dir` with the same db+hash identity,
+/// whatever its timestamp suffix (or none, old form).
+fn find_identity(dir: &Path, db: &str, hash: &str) -> Option<PathBuf> {
+    fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let name = e.file_name();
+        let name = name.to_str()?;
+        (queued_parts(name) == Some((db, hash)) && e.file_type().is_ok_and(|t| t.is_file()))
+            .then(|| e.path())
+    })
 }
 #[cfg(windows)]
 pub fn has_pending(dir: &Path) -> Result<bool> {
@@ -619,13 +665,16 @@ fn commit(src: &Path, dest: &Path) -> io::Result<()> {
         Ok(())
     }
 }
-// True only when this call created the destination file.
-fn publish(src: &Path, smb: &Path) -> Result<bool> {
+// (created, final destination name). created is true only when
+// this call created the destination file; identical content
+// already published under any timestamp (or the old name form)
+// dedupes to that existing name instead of a second copy.
+fn publish(src: &Path, smb: &Path) -> Result<(bool, String)> {
     let name = src
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| bad("Invalid queue filename"))?;
-    let (_, expected) = queued_parts(name).ok_or_else(|| bad("Invalid queue SHA-256 filename"))?;
+    let (db, expected) = queued_parts(name).ok_or_else(|| bad("Invalid queue SHA-256 filename"))?;
     if sha256(src)? != expected {
         return Err(bad("Local ZIP SHA-256 mismatch; preserved"));
     }
@@ -653,13 +702,19 @@ fn publish(src: &Path, smb: &Path) -> Result<bool> {
             .ok_or_else(|| bad("Invalid WinCC state path"))?;
         prohibit_work_tree(state, smb)?;
     }
-    let final_path = smb.join(name);
-    match sha256(&final_path) {
-        Ok(got) if got == expected => return Ok(false),
-        Ok(_) => return Err(bad("目的地已存在同名 ZIP，但雜湊不符；未覆蓋")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.into()),
+    if let Some(existing) = find_identity(smb, db, expected) {
+        let existing_name = existing
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(name)
+            .to_owned();
+        return match sha256(&existing) {
+            Ok(got) if got == expected => Ok((false, existing_name)),
+            Ok(_) => Err(bad("目的地已存在同身分 ZIP，但雜湊不符；未覆蓋")),
+            Err(e) => Err(e.into()),
+        };
     }
+    let final_path = smb.join(name);
     let partial = smb.join(format!("WINCC-{}.partial", unique()));
     let mut out = new_file(&partial).map_err(|e| {
         bad(&format!(
@@ -682,7 +737,7 @@ fn publish(src: &Path, smb: &Path) -> Result<bool> {
         if sha256(&final_path)? != expected {
             return Err(bad("目的 ZIP SHA-256 不符"));
         }
-        Ok(created)
+        Ok((created, name.to_owned()))
     })();
     let _ = fs::remove_file(partial);
     res.map_err(|e| bad(&format!("{label}發佈未完成：{e}")))
@@ -771,7 +826,7 @@ pub fn run_locked(dir: &Path, config: &Config, scheduled:bool, mut log: impl FnM
             "補傳本機 ZIP（本輪不重抓 SQL）：{} → {}",
             p.display(),config.destination.display()
         ));
-        let created=publish(&p,&config.destination)?;
+        let (created,final_name)=publish(&p,&config.destination)?;
         let name=p.file_name().and_then(|n|n.to_str()).ok_or_else(||bad("Invalid queue name"))?;
         log(&format!("{} 已核對：{name}",target_label(&config.destination)));
         let side=p.with_extension("owner");
@@ -781,7 +836,7 @@ pub fn run_locked(dir: &Path, config: &Config, scheduled:bool, mut log: impl FnM
                 if let Some((origin,scope))=owner.trim_end().split_once('\t') {
                     if origin==dest_key && lower_sha(scope){
                         let state=dir.join("WinCC-Managed").join(scope);
-                        let result=fs::metadata(&p).map_err(|e|Box::new(e) as Box<dyn std::error::Error>).and_then(|m|register_managed(&state,&config.destination,db,name,m.len(),&mut log));
+                        let result=fs::metadata(&p).map_err(|e|Box::new(e) as Box<dyn std::error::Error>).and_then(|m|register_managed(&state,&config.destination,db,&final_name,m.len(),&mut log));
                         if let Err(e)=result{log(&format!("已發佈；未完成保留處理：{e}"));}
                     }
                 }
@@ -869,16 +924,26 @@ pub fn run_locked(dir: &Path, config: &Config, scheduled:bool, mut log: impl FnM
                         "MANIFEST.txt",
                     ],
                 )?;
-                let ready = spool.join(fingerprint_name(db, &hash));
-                commit(&archive, &ready).map_err(|e| {
-                    bad(&format!("建立本機待傳 ZIP 失敗：{}；{e}", ready.display()))
-                })?;
+                let ready = match find_identity(&spool, db, &hash) {
+                    Some(existing) => existing,
+                    None => {
+                        let ready = spool.join(fingerprint_name_at(
+                            db,
+                            &hash,
+                            chrono::Local::now(),
+                        ));
+                        commit(&archive, &ready).map_err(|e| {
+                            bad(&format!("建立本機待傳 ZIP 失敗：{}；{e}", ready.display()))
+                        })?;
+                        ready
+                    }
+                };
                 log(&format!(
                     "本機 ZIP 已核對：{} → {}",
                     ready.display(),
                     config.destination.display()
                 ));
-                let name=fingerprint_name(db,&hash);
+                ready.file_name().and_then(|n|n.to_str()).ok_or_else(||bad("Invalid queue name"))?;
                 let size=fs::metadata(&ready)?.len();
                 let side=ready.with_extension("owner");
                 if let Some(scope_key)=scope.file_name().and_then(|s|s.to_str()){
@@ -886,7 +951,7 @@ pub fn run_locked(dir: &Path, config: &Config, scheduled:bool, mut log: impl FnM
                         log(&format!("{db}：無法記錄待傳歸屬；若需重試，該 ZIP 不自動清理：{e}"));
                     }
                 }
-                let created=publish(&ready,&config.destination)?;
+                let (created,name)=publish(&ready,&config.destination)?;
                 log(&format!("{} 已核對：{name}",target_label(&config.destination)));
                 if created {
                     if let Err(e)=register_managed(&scope,&config.destination,db,&name,size,&mut log){
@@ -1121,6 +1186,55 @@ mod tests {
         assert!(Config::parse(DB, r"\\host\share\..\bad", false).is_err());
         assert_eq!(escape("\t\r\n\\\0"), r"\t\r\n\\\0");
     }
+
+    #[test]
+    fn timestamped_name_parses_and_old_name_still_recognized() {
+        let hash = "a".repeat(64);
+        let when = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+            .unwrap()
+            .and_hms_opt(15, 57, 13)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .unwrap();
+        let new = fingerprint_name_at(DB, &hash, when);
+        assert_eq!(new, format!("{DB}--{hash}-20261215-155713.zip"));
+        assert_eq!(queued_parts(&new), Some((DB, hash.as_str())));
+        let old = fingerprint_name(DB, &hash);
+        assert_eq!(queued_parts(&old), Some((DB, hash.as_str())));
+        // Malformed stamps are foreign files, never managed.
+        assert!(queued_parts(&format!("{DB}--{hash}-20261315-155713.zip")).is_none());
+        assert!(queued_parts(&format!("{DB}--{hash}-20261215.zip")).is_none());
+        // Receipts (retention) accept both forms.
+        assert!(Receipt::parse(&format!("10000\t{new}\t1"), DB).is_some());
+        assert!(Receipt::parse(&format!("10000\t{old}\t1"), DB).is_some());
+    }
+    #[test]
+    fn identical_reexport_dedupes_across_timestamps() {
+        let root = std::env::temp_dir().join(format!("WinCC-dedupe-{}", unique()));
+        fs::create_dir(&root).unwrap();
+        let root = Workspace(root);
+        let dest = root.0.join("nas");
+        fs::create_dir(&dest).unwrap();
+        fs::write(root.0.join("probe.tsv"), b"ValueID\tPayload\n1\t00ff\n").unwrap();
+        let zip = root.0.join("work.zip");
+        let hash = pack(&root.0, &zip, &["probe.tsv"]).unwrap();
+        // First publish under the OLD name form.
+        let old_source = root.0.join(fingerprint_name(DB, &hash));
+        fs::copy(&zip, &old_source).unwrap();
+        let (created, final_name) = publish(&old_source, &dest).unwrap();
+        assert!(created);
+        assert_eq!(final_name, fingerprint_name(DB, &hash));
+        // Re-export identical content with a new timestamp: no
+        // second copy, resolves to the existing old name.
+        let when = chrono::Local::now();
+        let new_source = root.0.join(fingerprint_name_at(DB, &hash, when));
+        fs::copy(&zip, &new_source).unwrap();
+        let (created, final_name) = publish(&new_source, &dest).unwrap();
+        assert!(!created);
+        assert_eq!(final_name, fingerprint_name(DB, &hash));
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+    }
+
     #[test]
     fn publish_verified_idempotent_and_refuses_overwrite() {
         let root = std::env::temp_dir().join(format!("WinCC-{}", unique()));
@@ -1134,8 +1248,8 @@ mod tests {
         let name = fingerprint_name(DB, &hash);
         let source = root.0.join(&name);
         fs::rename(zip, &source).unwrap();
-        assert!(publish(&source, &d).unwrap());
-        assert!(!publish(&source, &d).unwrap());
+        assert!(publish(&source, &d).unwrap().0);
+        assert!(!publish(&source, &d).unwrap().0);
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
         assert!(publish(&source, &root.0.join("unavailable")).is_err());
         assert_eq!(sha256(&source).unwrap(), hash);
