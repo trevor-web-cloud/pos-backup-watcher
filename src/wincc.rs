@@ -1067,7 +1067,7 @@ mod tests {
         assert!(matches_db_prefix(&two.to_ascii_lowercase(),"PROJECT2_"));
         assert!(archive_queries(two,None).is_ok());
         let query=catalog_query("PROJECT2_",true,true).unwrap();
-        for v in ["LEFT(UPPER(name),8) = N'PROJECT2_'","HAS_DBACCESS(name) = 1","is_read_only = 1","is_in_standby = 0"]{assert!(query.contains(v),"{v}");}
+        for v in ["LEFT(UPPER(name),9) = N'PROJECT2_'","HAS_DBACCESS(name) = 1","is_read_only = 1","is_in_standby = 0"]{assert!(query.contains(v),"{v}");}
         assert!(!query.contains(" LIKE "));
     }
     #[test]
