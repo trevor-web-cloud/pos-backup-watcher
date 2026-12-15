@@ -50,8 +50,8 @@ jobs:
           function Invoke-Watcher {
             param([string[]]$WatcherArgs, [int]$ExpectExit)
             Write-Host ">>> pos-backup-watcher $($WatcherArgs -join ' ')"
-            & $exe @WatcherArgs
-            $code = $LASTEXITCODE
+            $proc = Start-Process -FilePath $exe -ArgumentList $WatcherArgs -Wait -PassThru -NoNewWindow
+            $code = $proc.ExitCode
             Write-Host "exit=$code (expected $ExpectExit)"
             if ($code -ne $ExpectExit) { throw "pos-backup-watcher $($WatcherArgs -join ' ') exited $code, expected $ExpectExit" }
           }
