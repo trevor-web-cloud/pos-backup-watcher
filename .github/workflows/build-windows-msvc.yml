@@ -22,7 +22,7 @@ jobs:
         run: |
           $out = & .\target\x86_64-pc-windows-msvc\release\pos-backup-watcher.exe --version
           Write-Host $out
-          if ($out -notmatch "0\.6") { throw "Unexpected --version output: $out" }
+          if ($out -notmatch "0\.6\.1") { throw "Unexpected --version output: $out" }
       - name: Build release (x86)
         run: cargo build --release --locked --target i686-pc-windows-msvc
       - name: Check x86 version output (WOW64)
@@ -30,7 +30,7 @@ jobs:
         run: |
           $out = & .\target\i686-pc-windows-msvc\release\pos-backup-watcher.exe --version
           Write-Host $out
-          if ($out -notmatch "0\.6") { throw "Unexpected x86 --version output: $out" }
+          if ($out -notmatch "0\.6\.1") { throw "Unexpected x86 --version output: $out" }
       - name: Autostart schedule smoke test (install, verify on-demand run, uninstall)
         shell: pwsh
         run: |
@@ -71,10 +71,65 @@ jobs:
       - name: Upload exe (x64)
         uses: actions/upload-artifact@v4
         with:
-          name: pos-backup-watcher-0.6-msvc-crt-static
+          name: pos-backup-watcher-0.6.1-msvc-crt-static
           path: target/x86_64-pc-windows-msvc/release/pos-backup-watcher.exe
       - name: Upload exe (x86)
         uses: actions/upload-artifact@v4
         with:
-          name: pos-backup-watcher-0.6-msvc-crt-static-x86
+          name: pos-backup-watcher-0.6.1-msvc-crt-static-x86
           path: target/i686-pc-windows-msvc/release/pos-backup-watcher.exe
+
+  build-win7-legacy:
+    # Windows 7 legacy builds via the tier-3 win7 targets and
+    # -Z build-std (nightly + rust-src). The regular builds import
+    # Win8/10-only APIs from modern std and cannot start on Win7.
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Build release (Win7 x86)
+        run: cargo +nightly build --release --locked -Z build-std=std --target i686-win7-windows-msvc
+      - name: Check Win7 x86 version output (WOW64)
+        shell: pwsh
+        run: |
+          $out = & .\target\i686-win7-windows-msvc\release\pos-backup-watcher.exe --version
+          Write-Host $out
+          if ($out -notmatch "0\.6\.1") { throw "Unexpected Win7 x86 --version output: $out" }
+      - name: Build release (Win7 x64)
+        run: cargo +nightly build --release --locked -Z build-std=std --target x86_64-win7-windows-msvc
+      - name: Check Win7 x64 version output
+        shell: pwsh
+        run: |
+          $out = & .\target\x86_64-win7-windows-msvc\release\pos-backup-watcher.exe --version
+          Write-Host $out
+          if ($out -notmatch "0\.6\.1") { throw "Unexpected Win7 x64 --version output: $out" }
+      - name: Verify no Win8/10-only imports in legacy exes
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -find "**\dumpbin.exe" | Select-Object -First 1
+          Write-Host "dumpbin: $dumpbin"
+          $banned = @("GetSystemTimePreciseAsFileTime","WaitOnAddress","WakeByAddressAll","WakeByAddressSingle","ProcessPrng")
+          foreach ($exe in @(".\target\i686-win7-windows-msvc\release\pos-backup-watcher.exe", ".\target\x86_64-win7-windows-msvc\release\pos-backup-watcher.exe")) {
+            $imports = & $dumpbin /imports $exe | Out-String
+            Write-Host "== $exe imports =="
+            Write-Host $imports
+            foreach ($name in $banned) {
+              if ($imports -match $name) { throw "Win8/10-only import $name found in $exe" }
+            }
+          }
+          Write-Host "No Win8/10-only imports found."
+      - name: Upload exe (Win7 x86)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pos-backup-watcher-0.6.1-msvc-crt-static-win7-x86
+          path: target/i686-win7-windows-msvc/release/pos-backup-watcher.exe
+      - name: Upload exe (Win7 x64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pos-backup-watcher-0.6.1-msvc-crt-static-win7
+          path: target/x86_64-win7-windows-msvc/release/pos-backup-watcher.exe

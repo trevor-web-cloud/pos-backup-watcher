@@ -1,4 +1,4 @@
-# POS Backup Watcher 0.6 (Rust)
+# POS Backup Watcher 0.6.1 (Rust)
 
 A single-executable resident watcher for **two or more files of
 any type** — POS2000 database backups (`.fdb`), documents,
@@ -16,7 +16,7 @@ failing never blocks the others. If two source files share the
 same stem (same name in different folders), their ZIP prefixes are
 disambiguated in config order (`Backup`, `Backup-2`, ...) with a
 logged warning, so their ZIPs and retention never collide.
-Version 0.6 adds **monthly retention** (in addition to the
+Version 0.6.1 adds **Windows 7 legacy builds** (see "Which download" below); no functional change from 0.6. Version 0.6 adds **monthly retention** (in addition to the
 latest 10, the last version of each of the most recent
 `KeepMonthlyMonths` calendar months is kept, default 12) and
 **failure alerts** (a visible popup when a sync ultimately
@@ -165,16 +165,23 @@ pos-backup-watcher --version
   immediately and saves `Language=zh-TW|en|de` in the config
   (default `zh-TW`). The settings window and picker dialogs are
   localized; console and log output stay in English.
-- **Which download:** 64-bit Windows → `...-msvc-crt-static.exe`
-  (x64); 32-bit Windows → `...-msvc-crt-static-x86.exe`. The x86
-  build also runs on 64-bit Windows, but x64 is preferred there.
-  Windows 10/11 are verified via CI. Windows 7 and XP are **not
-  supported**: the modern Rust standard library statically
-  imports Windows 8/10 APIs (e.g. `WaitOnAddress`,
-  `GetSystemTimePreciseAsFileTime`, `ProcessPrng`), so the exe
-  will not start on Windows 7 even though it is a single
-  crt-static file; XP would need a separate legacy toolchain
-  build with reduced features.
+- **Which download:** Windows 10/11 64-bit →
+  `...-msvc-crt-static.exe` (x64); Windows 10/11 32-bit →
+  `...-msvc-crt-static-x86.exe`. The x86 build also runs on
+  64-bit Windows, but x64 is preferred there. Windows 10/11 are
+  verified via CI.
+- **Windows 7:** use the legacy builds
+  `...-msvc-crt-static-win7-x86.exe` (32-bit Windows 7) or
+  `...-msvc-crt-static-win7.exe` (64-bit Windows 7). The regular
+  builds will not start on Windows 7: the modern Rust standard
+  library statically imports Windows 8/10 APIs (e.g.
+  `WaitOnAddress`, `GetSystemTimePreciseAsFileTime`,
+  `ProcessPrng`). The legacy builds are compiled for the Rust
+  `i686-win7-windows-msvc` / `x86_64-win7-windows-msvc` targets
+  with `build-std`, and CI verifies their import tables contain
+  none of those Windows 8/10-only APIs. They are otherwise the
+  same program with the same features. Windows XP is still not
+  supported.
 
 ## Architecture: resident from logon (autostart)
 

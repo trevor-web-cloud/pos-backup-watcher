@@ -6284,7 +6284,7 @@ mod tests {
 
     #[test]
     fn release_version_is_short() {
-        assert_eq!(release_version(), "0.6");
+        assert_eq!(release_version(), "0.6.1");
     }
 
     fn pair(source: &str, nas: &str) -> Pair {
