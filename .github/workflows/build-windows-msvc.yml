@@ -71,12 +71,12 @@ jobs:
       - name: Upload exe (x64)
         uses: actions/upload-artifact@v4
         with:
-          name: pos-backup-watcher-0.8.2-msvc-crt-static
+          name: pos-backup-watcher-0.8.3-msvc-crt-static
           path: target/x86_64-pc-windows-msvc/release/pos-backup-watcher.exe
       - name: Upload exe (x86)
         uses: actions/upload-artifact@v4
         with:
-          name: pos-backup-watcher-0.8.2-msvc-crt-static-x86
+          name: pos-backup-watcher-0.8.3-msvc-crt-static-x86
           path: target/i686-pc-windows-msvc/release/pos-backup-watcher.exe
 
   build-win7-legacy:
@@ -126,10 +126,10 @@ jobs:
       - name: Upload exe (Win7 x86)
         uses: actions/upload-artifact@v4
         with:
-          name: pos-backup-watcher-0.8.2-msvc-crt-static-win7-x86
+          name: pos-backup-watcher-0.8.3-msvc-crt-static-win7-x86
           path: target/i686-win7-windows-msvc/release/pos-backup-watcher.exe
       - name: Upload exe (Win7 x64)
         uses: actions/upload-artifact@v4
         with:
-          name: pos-backup-watcher-0.8.2-msvc-crt-static-win7
+          name: pos-backup-watcher-0.8.3-msvc-crt-static-win7
           path: target/x86_64-win7-windows-msvc/release/pos-backup-watcher.exe

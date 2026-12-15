@@ -551,7 +551,10 @@ fn pack(src: &Path, dest: &Path, names: &[&str]) -> Result<String> {
             *name,
             SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated)
-                .large_file(true),
+                .large_file(true)
+                // Export files were just written; their mtime is
+                // the export/sync time.
+                .last_modified_time(crate::zip_entry_time(&src.join(name))),
         )?;
         io::copy(&mut File::open(src.join(name))?, &mut z)?;
     }

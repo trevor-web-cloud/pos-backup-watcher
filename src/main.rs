@@ -1858,6 +1858,35 @@ fn sha256_file(path: &Path) -> io::Result<String> {
 /// Note the converse: backing up an already-zipped POS backup
 /// (.zip source) produces a zip-inside-zip the exporter cannot
 /// read directly; monitor the .fdb itself for POS2000 use.
+/// ZIP (DOS) entry timestamp for a filesystem time: local time,
+/// 2-second granularity, no timezone. Clamped to the ZIP range
+/// 1980-01-01..2107-12-31; conversion failure falls back to
+/// 1980-01-01. Without this, entries carried a zero/default DOS
+/// date that Explorer renders as 1899-12-30.
+pub(crate) fn zip_datetime(when: SystemTime) -> zip::DateTime {
+    use chrono::{Datelike, Timelike};
+    let local: DateTime<Local> = when.into();
+    let year = local.year().clamp(1980, 2107) as u16;
+    zip::DateTime::from_date_and_time(
+        year,
+        local.month() as u8,
+        local.day() as u8,
+        local.hour() as u8,
+        local.minute() as u8,
+        local.second() as u8,
+    )
+    .unwrap_or_default()
+}
+
+/// ZIP entry timestamp from a path's modification time (sync time
+/// if the metadata cannot be read).
+pub(crate) fn zip_entry_time(path: &Path) -> zip::DateTime {
+    let when = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| SystemTime::now());
+    zip_datetime(when)
+}
+
 fn compression_method_for(source: &Path) -> zip::CompressionMethod {
     const STORED_EXTENSIONS: &[&str] = &[
         "zip", "7z", "rar", "gz", "bz2", "xz", "zst", "jpg", "jpeg", "png", "gif",
@@ -1906,7 +1935,8 @@ fn write_zip_folder(root: &Path, zip_path: &Path, own: &[PathBuf]) -> io::Result
     let stats = walk_tree(root, own, &mut |path, zip_name, is_dir| {
         if is_dir {
             let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
+                .compression_method(zip::CompressionMethod::Stored)
+                .last_modified_time(zip_entry_time(path));
             writer
                 .add_directory(zip_name, options)
                 .map_err(io::Error::other)?;
@@ -1924,7 +1954,8 @@ fn write_zip_folder(root: &Path, zip_path: &Path, own: &[PathBuf]) -> io::Result
         };
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(compression_method_for(path))
-            .large_file(true);
+            .large_file(true)
+            .last_modified_time(zip_entry_time(path));
         writer
             .start_file(zip_name, options)
             .map_err(io::Error::other)?;
@@ -1971,7 +2002,8 @@ fn write_zip(source: &Path, zip_path: &Path) -> io::Result<ZipOutcome> {
     let mut writer = zip::ZipWriter::new(output);
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(compression_method_for(source))
-        .large_file(true);
+        .large_file(true)
+        .last_modified_time(zip_entry_time(source));
     writer
         .start_file(entry_name, options)
         .map_err(io::Error::other)?;
@@ -6652,9 +6684,36 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn zip_entry_timestamp_matches_source_mtime() {
+        // Regression (0.8.3): entries used to carry a zero/default
+        // DOS date that Explorer renders as 1899-12-30.
+        let root = std::env::temp_dir().join(format!(
+            "pos-backup-watcher-zip-time-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("BackupA.fdb");
+        fs::write(&source, b"profile data").unwrap();
+        let zip_path = root.join("out.zip");
+        write_zip(&source, &zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let entry = archive.by_index(0).unwrap();
+        let stamp = entry.last_modified().expect("entry timestamp present");
+        let expected = zip_entry_time(&source);
+        assert!(stamp.year() >= 2026, "not 1899/1980: {}", stamp);
+        assert_eq!(stamp.year(), expected.year());
+        assert_eq!(stamp.month(), expected.month());
+        // DOS time has 2-second granularity.
+        assert!(stamp.second().abs_diff(expected.second()) <= 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn release_version_is_short() {
-        assert_eq!(release_version(), "0.8.2");
+        assert_eq!(release_version(), "0.8.3");
     }
 
     fn pair(source: &str, nas: &str) -> Pair {
