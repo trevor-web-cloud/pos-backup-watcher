@@ -1,4 +1,10 @@
-# POS Backup Watcher 0.6.1 (Rust)
+# POS2000 / WinCC Backup 0.8.2 (Rust)
+
+0.8.2 adds a literal, editable TagLogging Fast database prefix, recently recorded backup status, and scrolling to the latest log entry. Existing timing and retention remain unchanged.
+
+0.8.0: Both polling intervals are independent, default 15 minutes (1–1440), and both default to latest 10 plus the last of each of the most recent 12 calendar months. This replaces the old POS adaptive polling and WinCC daily task; old POS keys remain readable for rollback. See docs/部署與驗收.md for current deployment and migration. Configure 1 POS → 2 WinCC → 3 Scheduling. Page 3 holds language controls for all pages and the Windows schedule actions. Closing the GUI does not create or start a task.
+
+WinCC remote read-only backup was added as a separate page, with its own Windows Task Scheduler command and verified SMB publication. See [deployment and acceptance](docs/部署與驗收.md). The remaining sections document the existing POS2000 watcher inherited from 0.6.1.
 
 A single-executable resident watcher for **two or more files of
 any type** — POS2000 database backups (`.fdb`), documents,
@@ -31,7 +37,7 @@ is ignored with a log warning and the previous configuration
 keeps running. Version 0.4 fixed the launch behaviour: every interactive launch
 (plain double-click, no flags) opens the settings window first,
 whether a config already exists or not, so new files/folders can
-be added on later runs too; closing the window starts watching.
+be added on later runs too. Closing the Windows settings GUI does not start a task.
 `--background` (logon task) and the new `--watch` flag skip the
 window and watch immediately. Version 0.3 added: append mode (the settings window's
 **新增一組備份檔與資料夾** button and the `--add` flag append new
@@ -100,10 +106,8 @@ pos-backup-watcher --version
   runs directly, showing autostart status, the configured pair
   count/list, and all buttons （安裝/移除自動啟動、測試排程、
   重新選擇、新增一組、新增資料夾備份、開啟 log 資料夾、語言
-  切換）. Add files/folders there on any run; **closing the
-  window starts watching** with the updated config (startup sync,
-  then poll every 5 seconds, re-sync only what changed; stop
-  with Ctrl+C). If a resident instance is already running, the
+  切換）. Add files/folders there on any run. On Windows, closing the
+  window only exits settings. Start monitoring explicitly from page 3. If a resident instance is already running, the
   window still opens with a notice; closing it exits without
   starting a second watcher; the resident instance hot-reloads
   the config within a few seconds, so added pairs start being
@@ -200,9 +204,7 @@ in to Windows, built into the software rather than set up by hand:
   繁體中文 / English / Deutsch language switch buttons. The
   window shows the current autostart status (installed or not,
   task name, exe path) and the configured pair count/list,
-  refreshed after every action. On an interactive launch,
-  closing it starts watch mode; with `--settings`, closing it
-  exits. After first-run configuration is saved, this window
+  refreshed after relevant changes. On Windows, closing it exits settings without starting a backup. After first-run configuration is saved, this window
   opens so you click install yourself — autostart is never
   installed silently.
 - **Console equivalents** for scripting: `--install-autostart`,

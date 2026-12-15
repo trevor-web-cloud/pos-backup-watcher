@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! pos-backup-watcher: watch a database backup file and sync
 //! timestamped ZIP copies to a NAS folder, keeping the latest 10.
 //!
@@ -12,6 +13,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(any(windows, test))]
+mod wincc;
+
 use chrono::{DateTime, Local};
 use sha2::{Digest, Sha256};
 
@@ -22,14 +26,19 @@ const KEEP_LATEST: usize = 10;
 const DEFAULT_KEEP_MONTHLY_MONTHS: u64 = 12;
 const QUIET_SECONDS: u64 = 15;
 const MAX_WAIT_SECONDS: u64 = 600;
-const POLL_SECONDS: u64 = 5;
+const CONFIG_POLL_SECONDS: u64 = 5;
+const DEFAULT_CHECK_MINUTES: u64 = 15;
+fn parse_check_minutes(text:&str)->Option<u64>{
+    let t=text.trim();
+    if t.is_empty() || !t.bytes().all(|b|b.is_ascii_digit()){return None}
+    t.parse().ok().filter(|v|(1..=1440).contains(v))
+}
 const CONFIG_FILE_NAME: &str = "pos-backup-watcher.config.txt";
 const LOG_FILE_NAME: &str = "pos-backup-watcher.log";
 const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 fn release_version() -> &'static str {
-    let v = env!("CARGO_PKG_VERSION");
-    v.strip_suffix(".0").unwrap_or(v)
+    env!("CARGO_PKG_VERSION")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,14 +114,14 @@ fn ui_text(lang: Lang, key: &str) -> &'static str {
         ("status_not_installed", Lang::En) => "Autostart at logon: not installed\r\nScheduled task: {} (does not exist yet)",
         ("status_not_installed", Lang::De) => "Autostart bei Anmeldung: nicht installiert\r\nGeplante Aufgabe: {} (existiert noch nicht)",
         ("btn_install", Lang::ZhTw) => "安裝開機自動啟動",
-        ("btn_install", Lang::En) => "Install autostart at logon",
-        ("btn_install", Lang::De) => "Autostart bei Anmeldung installieren",
+        ("btn_install", Lang::En) => "Install POS task",
+        ("btn_install", Lang::De) => "POS-Autostart",
         ("btn_uninstall", Lang::ZhTw) => "移除自動啟動",
-        ("btn_uninstall", Lang::En) => "Remove autostart",
-        ("btn_uninstall", Lang::De) => "Autostart entfernen",
-        ("btn_verify", Lang::ZhTw) => "測試排程",
-        ("btn_verify", Lang::En) => "Test schedule",
-        ("btn_verify", Lang::De) => "Zeitplan testen",
+        ("btn_uninstall", Lang::En) => "Remove POS autostart",
+        ("btn_uninstall", Lang::De) => "Autostart löschen",
+        ("btn_verify", Lang::ZhTw) => "測試 POS 排程",
+        ("btn_verify", Lang::En) => "Test POS task",
+        ("btn_verify", Lang::De) => "POS-Aufgabe testen",
         ("btn_reselect", Lang::ZhTw) => "重新選擇備份檔與資料夾",
         ("btn_reselect", Lang::En) => "Re-select backup files and folders",
         ("btn_reselect", Lang::De) => "Sicherungsdateien und Ordner neu auswählen",
@@ -245,15 +254,14 @@ fn ui_text(lang: Lang, key: &str) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Config {
     pairs: Vec<Pair>,
+    pos_check_minutes: u64,
     /// Minimum interval between syncs of the same file.
     /// Default 15 minutes; zero means no throttle.
     min_sync_interval: Duration,
     /// Enter Idle after this long with no detected change.
-    /// Default 60 minutes; zero means never enter Idle.
+    /// Legacy compatibility only; fixed source cadence ignores this key.
     idle_after: Duration,
-    /// In Idle, check the file only this often. Default 5 minutes:
-    /// metadata polling is cheap, and 5 minutes caps idle change
-    /// detection delay at 5 minutes (vs up to 1 hour at 60).
+    /// Legacy compatibility only; fixed source cadence ignores this key.
     idle_check_interval: Duration,
     /// Rotate the log into a timestamped ZIP above this size.
     /// Default 10 MB (LogRotateMB; LogRotateBytes test override).
@@ -300,6 +308,7 @@ fn parse_config(text: &str) -> (Config, Vec<String>) {
     let mut loose_sources: Vec<PathBuf> = Vec::new();
     let mut loose_nas: Option<PathBuf> = None;
     let mut saw_section = false;
+    let mut pos_check_minutes=DEFAULT_CHECK_MINUTES;
     let mut interval_minutes: Option<u64> = None;
     let mut interval_seconds: Option<u64> = None;
     let mut idle_after_minutes: Option<u64> = None;
@@ -420,6 +429,10 @@ fn parse_config(text: &str) -> (Config, Vec<String>) {
                     value
                 )),
             },
+            "PosCheckMinutes" => match parse_check_minutes(value) {
+                Some(v)=>pos_check_minutes=v,
+                None=>errors.push("Invalid PosCheckMinutes; enter 1–1440".into())
+            },
             "LogRotateMB" => match value.parse::<u64>() {
                 Ok(v) => log_rotate_mb = Some(v),
                 Err(_) => errors.push(format!("Invalid LogRotateMB value: {}", value)),
@@ -502,6 +515,7 @@ fn parse_config(text: &str) -> (Config, Vec<String>) {
     (
         Config {
             pairs,
+            pos_check_minutes,
             min_sync_interval: pick(interval_seconds, interval_minutes, 15 * 60),
             idle_after: pick(idle_after_seconds, idle_after_minutes, 60 * 60),
             // Default 5 minutes, not 60: see Config field docs.
@@ -534,6 +548,7 @@ fn format_config(config: &Config) -> String {
             out.push_str(&format!("{}Seconds={}\n", name, secs));
         }
     }
+    out.push_str(&format!("PosCheckMinutes={}\n",config.pos_check_minutes));
     write_interval(&mut out, "MinSyncInterval", config.min_sync_interval);
     write_interval(&mut out, "IdleAfter", config.idle_after);
     write_interval(&mut out, "IdleCheckInterval", config.idle_check_interval);
@@ -570,6 +585,7 @@ fn format_config(config: &Config) -> String {
 fn default_config() -> Config {
     Config {
         pairs: Vec::new(),
+        pos_check_minutes:DEFAULT_CHECK_MINUTES,
         min_sync_interval: Duration::from_secs(15 * 60),
         idle_after: Duration::from_secs(60 * 60),
         idle_check_interval: Duration::from_secs(5 * 60),
@@ -619,7 +635,7 @@ fn normalized_path_key(path: &Path) -> String {
 /// syncing the log writes the log, which changes the log, which
 /// re-syncs forever (feedback loop seen on a real device).
 fn own_files(dir: &Path, config_path: &Path) -> Vec<PathBuf> {
-    let mut files = vec![dir.join(LOG_FILE_NAME), config_path.to_path_buf()];
+    let mut files = vec![dir.join(LOG_FILE_NAME), config_path.to_path_buf(), dir.join("WinCC-Backup")];
     if let Ok(exe) = std::env::current_exe() {
         files.push(exe);
     }
@@ -628,7 +644,10 @@ fn own_files(dir: &Path, config_path: &Path) -> Vec<PathBuf> {
 
 fn is_own_file(path: &Path, own: &[PathBuf]) -> bool {
     let key = normalized_path_key(path);
-    own.iter().any(|own_path| normalized_path_key(own_path) == key)
+    own.iter().any(|own_path| {
+        let n=normalized_path_key(own_path);
+        n == key || (own_path.file_name().and_then(|n|n.to_str()) == Some("WinCC-Backup") && key.starts_with(&(n + "/")))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -927,95 +946,13 @@ fn throttle_decision(
     }
 }
 
-/// Backoff before retrying a failed sync: 60s, or the configured
-/// interval if that is shorter (and non-zero). Never hammers SMB.
-fn retry_delay(interval: Duration) -> Duration {
-    if interval.is_zero() || interval > Duration::from_secs(60) {
-        Duration::from_secs(60)
-    } else {
-        interval
-    }
+/// A scan deadline advances only after a due scan is admitted. A slow
+/// or suspended workstation never runs a burst of missed scans.
+fn take_pos_scan(next: &mut Instant, now: Instant, minutes:u64) -> bool {
+    if now < *next { return false; }
+    *next=now+Duration::from_secs(minutes*60);
+    true
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Active,
-    Idle,
-}
-
-/// Per-file adaptive check interval state machine (pure, injected
-/// time for unit tests). Active: poll every POLL_SECONDS. Idle:
-/// check every idle_check_interval. A detected change always
-/// returns to Active and resets the no-change timer.
-#[derive(Debug, Clone)]
-struct AdaptiveState {
-    mode: Mode,
-    last_change: Instant,
-    next_check: Instant,
-}
-
-impl AdaptiveState {
-    fn new(now: Instant) -> Self {
-        AdaptiveState {
-            mode: Mode::Active,
-            last_change: now,
-            next_check: now + Duration::from_secs(POLL_SECONDS),
-        }
-    }
-
-    fn due(&self, now: Instant) -> bool {
-        now >= self.next_check
-    }
-
-    /// A poll found no change. Returns true exactly once, on the
-    /// Active -> Idle transition.
-    fn on_no_change(
-        &mut self,
-        now: Instant,
-        idle_after: Duration,
-        idle_check_interval: Duration,
-    ) -> bool {
-        match self.mode {
-            Mode::Active => {
-                if !idle_after.is_zero()
-                    && now.saturating_duration_since(self.last_change) >= idle_after
-                {
-                    self.mode = Mode::Idle;
-                    self.next_check = now + idle_check_interval;
-                    true
-                } else {
-                    self.next_check = now + Duration::from_secs(POLL_SECONDS);
-                    false
-                }
-            }
-            Mode::Idle => {
-                self.next_check = now + idle_check_interval;
-                false
-            }
-        }
-    }
-
-    /// A change was detected. Returns true if this woke the file
-    /// from Idle (its sync must not be throttled).
-    fn on_change(&mut self, now: Instant) -> bool {
-        let woke = self.mode == Mode::Idle;
-        self.mode = Mode::Active;
-        self.last_change = now;
-        self.next_check = now + Duration::from_secs(POLL_SECONDS);
-        woke
-    }
-
-    /// Schedule the next check after an error/missing file,
-    /// keeping the current mode.
-    fn on_error(&mut self, now: Instant, idle_check_interval: Duration) {
-        self.next_check = now
-            + match self.mode {
-                Mode::Active => Duration::from_secs(POLL_SECONDS),
-                Mode::Idle => idle_check_interval,
-            };
-    }
-}
-
 
 /// Failure alert state for one pair (0.6): alert on the first
 /// ultimate failure, then at most once per repeat window while
@@ -1216,23 +1153,19 @@ struct PairState {
     last_seen: Option<Signature>,
     last_sync: Option<Instant>,
     pending: bool,
-    pending_logged: bool,
-    due_at: Option<Instant>,
     missing_reported: bool,
-    adaptive: AdaptiveState,
+    next_check: Instant,
     alerts: FailureTracker,
 }
 
 impl PairState {
-    fn fresh(source: &Path, now: Instant) -> Self {
+    fn fresh(now: Instant) -> Self {
         PairState {
-            last_seen: signature(source).ok(),
+            last_seen: None,
             last_sync: None,
             pending: false,
-            pending_logged: false,
-            due_at: None,
             missing_reported: false,
-            adaptive: AdaptiveState::new(now),
+            next_check: now,
             alerts: FailureTracker::default(),
         }
     }
@@ -1306,7 +1239,7 @@ fn merge_reloaded_pairs(
             // Destination changed: sync promptly to the new
             // folder instead of waiting out the throttle.
             kept.state.pending = true;
-            kept.state.due_at = Some(now);
+            
             changed.push(pair.clone());
             watch.push(kept);
             continue;
@@ -1315,7 +1248,7 @@ fn merge_reloaded_pairs(
         watch.push(WatchPair {
             pair: pair.clone(),
             prefix: prefix.clone(),
-            state: PairState::fresh(&pair.source_file, now),
+            state: PairState::fresh(now),
             needs_initial_sync: true,
         });
     }
@@ -1636,8 +1569,10 @@ impl Logger {
 
     fn write_line(&self, message: &str) {
         let line = format!("[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S"), message);
-        println!("{}", line);
-        let _ = io::stdout().flush();
+        let mut stdout=io::stdout().lock();
+        let _=writeln!(stdout,"{}",line);
+        let _=stdout.flush();
+        drop(stdout);
         let result = OpenOptions::new()
             .create(true)
             .append(true)
@@ -1749,6 +1684,7 @@ fn walk_tree(
                 continue;
             }
             if meta.is_dir() {
+                if is_own_file(&path, own) {stats.excluded_own.push(path);continue;}
                 stats.signature.dir_count += 1;
                 visit(&path, &format!("{}/", child_rel), true)?;
                 subdirs.push((path, child_rel));
@@ -2716,7 +2652,8 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<CliArgs, String> {
 /// interactive launch (double-click, no flags) always opens the
 /// settings window first — first run after the picker flow, later
 /// runs directly — so files/folders can be added on every launch;
-/// closing the window starts watch mode. --background (logon task)
+/// the native Windows GUI is handled as settings-only before this helper.
+/// --background (logon task)
 /// and --watch skip the window and watch immediately. Management,
 /// append, settings-only, and --once flags keep their semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2729,6 +2666,18 @@ enum LaunchMode {
     FirstRunSelect,
     SettingsThenWatch,
     WatchDirect,
+}
+
+fn settings_only_launch(explicit:bool,windows:bool,argv_len:usize)->bool {
+    explicit || (windows && argv_len==1)
+}
+#[cfg(test)]
+#[test]
+fn windows_double_click_is_settings_only() {
+    assert!(settings_only_launch(false,true,1));
+    assert!(settings_only_launch(true,true,2));
+    assert!(!settings_only_launch(false,true,2));
+    assert!(!settings_only_launch(false,false,1));
 }
 
 fn decide_launch(cli: &CliArgs, has_config: bool, interactive: bool) -> LaunchMode {
@@ -2857,6 +2806,42 @@ fn autostart_task_xml(exe_path: &Path, working_dir: &Path, user_id: Option<&str>
         exe = xml_escape(&exe_path.display().to_string()),
         dir = xml_escape(&working_dir.display().to_string()),
     )
+}
+
+#[cfg(any(windows,test))]
+const WINCC_TASK: &str = "WinCC-TagLogging-Backup";
+#[cfg(any(windows,test))]
+const MANAGED_WINCC_TASK: &str = "POS-WinCC Backup managed polling";
+
+#[cfg(any(windows,test))]
+fn schedule_time(text: &str) -> Option<chrono::NaiveTime> {
+    let b=text.trim().as_bytes();
+    if b.len()!=5 || b[2]!=b':' || ![0,1,3,4].iter().all(|&i| b[i].is_ascii_digit()) { return None; }
+    chrono::NaiveTime::parse_from_str(text.trim(), "%H:%M").ok()
+}
+
+#[cfg(any(windows,test))]
+fn wincc_periodic_xml(exe:&Path, dir:&Path, user:&str, first:chrono::NaiveDateTime, minutes:u64)->String {
+    format!(r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<RegistrationInfo><Description>{tag}</Description></RegistrationInfo>
+<Triggers><TimeTrigger><Repetition><Interval>PT{minutes}M</Interval></Repetition><StartBoundary>{first}</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
+<Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>false</StartWhenAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>
+<Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--wincc-run</Arguments><WorkingDirectory>{dir}</WorkingDirectory></Exec></Actions></Task>"#,
+    first=first.format("%Y-%m-%dT%H:%M:%S"),tag=MANAGED_WINCC_TASK,
+    user=xml_escape(user), exe=xml_escape(&exe.to_string_lossy()), dir=xml_escape(&dir.to_string_lossy()))
+}
+
+#[cfg(test)]
+#[test]
+fn periodic_wincc_task_local_time_and_paths() {
+    for bad in ["", "2:00", "24:00", "02:60", "02:00:00", "ab:cd"] { assert!(schedule_time(bad).is_none(), "{bad}"); }
+    let day=chrono::NaiveDate::from_ymd_opt(2026,12,15).unwrap();
+    let xml=wincc_periodic_xml(Path::new(r"D:\備份&A\app.exe"),Path::new(r"D:\備份&A"),"A<B",day.and_time(schedule_time("02:00").unwrap()),15);
+    assert_eq!(WINCC_TASK,"WinCC-TagLogging-Backup");
+    for part in ["2026-12-15T02:00:00", "<Interval>PT15M</Interval>", "A&lt;B", "備份&amp;A", "--wincc-run", "InteractiveToken", "IgnoreNew"] { assert!(xml.contains(part),"{part}"); }
+    assert!(!xml.contains("--background"));
 }
 
 /// schtasks.exe reads task XML as UTF-16; write UTF-16LE with BOM
@@ -2992,7 +2977,9 @@ fn decode_console_output(bytes: &[u8]) -> String {
 
 #[cfg(windows)]
 fn run_schtasks(logger: &Logger, args: &[String]) -> Option<(bool, String)> {
-    match std::process::Command::new("schtasks.exe").args(args).output() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    match std::process::Command::new("schtasks.exe").creation_flags(CREATE_NO_WINDOW).args(args).output() {
         Ok(output) => {
             let mut text = decode_console_output(&output.stdout).trim().to_string();
             let stderr = decode_console_output(&output.stderr).trim().to_string();
@@ -3144,28 +3131,27 @@ fn autostart_status(logger: &Logger) -> bool {
     false
 }
 
-/// Hide this process's console window (--background, used by the
-/// logon task). Logging to the log file continues unchanged; the
-/// console mirror simply has nowhere visible to go.
+// Double-click and scheduled runs are GUI-subsystem entry points with no
+// console. Only explicit CLI commands may reuse an already open console.
+#[cfg(any(windows, test))]
+fn wants_existing_console(args:&[std::ffi::OsString])->bool{
+    !args.is_empty() && !args.iter().any(|arg| matches!(arg.to_str(),
+        Some("--settings" | "--background" | "--wincc-run")
+    ))
+}
 #[cfg(windows)]
-fn hide_console_window() {
-    use windows_sys::Win32::System::Console::GetConsoleWindow;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-    // SAFETY: GetConsoleWindow returns this process's console window
-    // handle or null when there is none; ShowWindow with SW_HIDE on
-    // that handle only changes its visibility. No pointers are
-    // dereferenced and no memory is shared.
+fn connect_existing_console() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{AttachConsole,GetStdHandle,ATTACH_PARENT_PROCESS,STD_OUTPUT_HANDLE};
+    // Avoid replacing an inherited or redirected output stream. Never create
+    // a console, and never hide the console of a different process.
     unsafe {
-        let hwnd = GetConsoleWindow();
-        if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_HIDE);
+        let output=GetStdHandle(STD_OUTPUT_HANDLE);
+        if output.is_null()||output==INVALID_HANDLE_VALUE{
+            let _=AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
 }
-
-#[cfg(not(windows))]
-fn hide_console_window() {}
-
 /// Single-instance guard for watch mode, held for the process
 /// lifetime. Windows: named mutex. Other platforms: lock file next
 /// to the exe (also makes the logic testable on Linux).
@@ -3437,14 +3423,6 @@ fn count_startup_lines(log_text: &str) -> usize {
 
 /// Silent task query for status display: Some(command) installed,
 /// None not installed / query failed.
-#[cfg(windows)]
-fn query_autostart_command(logger: &Logger) -> Option<Option<String>> {
-    match run_schtasks(logger, &schtasks_status_args()) {
-        Some((true, xml)) => Some(extract_task_command(&xml)),
-        _ => None,
-    }
-}
-
 /// Full verification: definition checks, then an on-demand test
 /// run when no watcher is resident. Returns (overall_pass, report
 /// lines); every line is also logged. A resident instance is never
@@ -3625,10 +3603,8 @@ fn verify_autostart_report(logger: &Logger, _dir: &Path) -> (bool, Vec<String>) 
 // Settings window (--settings and every interactive launch,
 // Windows): buttons for autostart
 // install / remove / test, re-selecting backup files and folders,
-// and opening the log folder. Raw Win32 via windows-sys, following
-// the pos-fdb-stats gui.rs patterns. On an interactive launch
-// closing it starts watch mode (unless a resident instance is
-// already running); with --settings closing exits cleanly.
+// and opening the log folder. Raw Win32 via windows-sys. On Windows,
+// closing settings exits without starting a new watcher.
 // Console flags remain for
 // scripting and share the same install/uninstall/verify code.
 // ---------------------------------------------------------------------
@@ -3655,15 +3631,70 @@ fn configured_pairs(config_path: &Path) -> Vec<Pair> {
         .unwrap_or_default()
 }
 
+// Schedule positions in logical pixels. Reflow actions across the available
+// width, and keep the first-run label on its own row, away from WinCC interval.
+#[cfg(any(windows,test))]
+type UiRect = (i32,i32,i32,i32);
+#[cfg(any(windows,test))]
+fn schedule_row(width:i32,y:i32)->[UiRect;3] {
+    let start=20;
+    let gap=8;
+    let span=(width-2*gap)/3;
+    std::array::from_fn(|i| {
+        let x=start+i as i32*(span+gap);
+        let w=if i==2 {start+width-x}else{span};
+        (x,y,w,36)
+    })
+}
+#[cfg(any(windows,test))]
+fn schedule_inputs(width:i32,height:i32)->[UiRect;13] {
+    let action_w=(width-280).clamp(200,250);
+    let action_x=20+width-action_w;
+    [
+        (20,52,width,43),     // background notice, allows two lines
+        (20,98,width,85),     // schedule status
+        (20,277,194,25),      // POS label
+        (220,271,72,34),      // POS minutes
+        (action_x,270,action_w,36),
+        (20,317,194,25),      // WinCC interval label
+        (220,311,72,34),      // WinCC minutes
+        (action_x,310,action_w,36),
+        (20,357,194,25),      // short first-time caption
+        (220,351,87,34),      // optional start time
+        (317,352,width-297,41), // format + optional hint, two lines
+        (20,399,width,(height-455).max(24)), // reserve footer, scrollable
+        (20,height-52,width,38), // footer envelope
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn schedule_layout_reserves_footer_and_separates_first_time_from_interval() {
+    for (w,h) in [(500,480),(520,500),(600,620),(684,648),(700,650)] {
+        let fields=schedule_inputs(w,h);
+        let mut rects=fields.to_vec();
+        rects.extend(schedule_row(w,187));
+        rects.extend(schedule_row(w,227));
+        for (i,&(x,y,ww,hh)) in rects.iter().enumerate(){
+            assert!(x>=20 && y>=50 && ww>0 && hh>0 && x+ww<=20+w && y+hh<=h);
+            for &(a,b,c,d) in rects.iter().skip(i+1){
+                assert!(x+ww<=a || a+c<=x || y+hh<=b || b+d<=y,"overlap {:?} {:?}", (x,y,ww,hh),(a,b,c,d));
+            }
+        }
+        assert!(fields[8].1>=fields[6].1+fields[6].3);
+        assert!(fields[10].2>=200);
+    }
+}
+
 #[cfg(windows)]
 mod settings_window {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell,RefCell};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, UpdateWindow, DEFAULT_GUI_FONT, HBRUSH};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, GetStockObject, UpdateWindow, DEFAULT_GUI_FONT, HBRUSH, HFONT};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -3681,6 +3712,571 @@ mod settings_window {
     const BTN_LANG_DE: usize = 213;
     const WM_SETFONT_MSG: u32 = 0x0030;
 
+    // Native window coordinates stay in Windows logical pixels so ordinary
+    // user display scaling still applies. Avoid newer DPI imports on Win7.
+    const TEXT_HEIGHT: i32 = 18;
+    thread_local! {
+        static UI_FONT: Cell<HFONT> = const { Cell::new(null_mut()) };
+    }
+
+    unsafe fn setup_font() {
+        let face=wide("Microsoft JhengHei");
+        let font=CreateFontW(-TEXT_HEIGHT,0,0,0,400,0,0,0,1,0,0,5,0,face.as_ptr());
+        UI_FONT.with(|f| f.set(font));
+    }
+
+    unsafe fn free_font() {
+        let font=UI_FONT.with(|f|f.replace(null_mut()));
+        if !font.is_null(){DeleteObject(font.cast());}
+    }
+
+    unsafe fn client_layout(hwnd:HWND)->(i32,i32) {
+        let mut rect=RECT::default();
+        if GetClientRect(hwnd,&mut rect)==0{return (600,620);}
+        ((rect.right-rect.left-40).max(500), (rect.bottom-rect.top).max(480))
+    }
+
+    unsafe fn window_rect()->(i32,i32,i32,i32) {
+        let mut area=RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA,0,(&mut area as *mut RECT).cast(),0)==0{return (CW_USEDEFAULT,CW_USEDEFAULT,740,685);}
+        let (aw,ah)=(area.right-area.left,area.bottom-area.top);
+        let (w,h)=((aw-16).clamp(540,740),(ah-12).clamp(520,685));
+        (area.left+((aw-w)/2).max(0),area.top+((ah-h)/2).max(0),w,h)
+    }
+    const POS_PAGE: usize=220;
+    const WINCC_PAGE: usize=221;
+    const WINCC_SAVE: usize=222;
+    const WINCC_RUN: usize=223;
+    const WINCC_TIMER: usize=224;
+    const WINCC_STATUS_TIMER: usize=251;
+    const WINCC_LIST: usize=225;
+    const WINCC_PICK_DEST: usize=226;
+    const SCHEDULE_PAGE: usize=227;
+    const SCHEDULE_CREATE: usize=242;
+    const SCHEDULE_REFRESH: usize=243;
+    const SCHEDULE_OPEN: usize=244;
+    const SCHEDULE_RUN_POS: usize=245;
+    const SCHEDULE_SAVE_POS: usize=246;
+    struct ScheduleUi { widgets:Vec<HWND>, status:HWND, time:HWND, pos_minutes:HWND, cc_minutes:HWND, result:HWND }
+    thread_local! {
+        static SCHEDULE_UI: RefCell<Option<ScheduleUi>> = const { RefCell::new(None) };
+        static PAGE: Cell<usize> = const { Cell::new(POS_PAGE) };
+    }
+    struct WinccUi {
+        widgets: Vec<HWND>,
+        db:HWND,smb:HWND,secret:HWND,result:HWND,retarget:HWND,auto:HWND,auto_selection:HWND,prefix:HWND,job_status:HWND,
+        save:HWND,run:HWND,list:HWND,
+        listing:Option<std::sync::mpsc::Receiver<Result<Vec<String>,String>>>,
+        rx:Option<std::sync::mpsc::Receiver<(Option<bool>,String)>>,
+        log:String,
+        shown_status:Option<crate::wincc::JobStatus>,
+    }
+    thread_local! {
+        static WINCC_UI: RefCell<Option<WinccUi>> = const { RefCell::new(None) };
+    }
+    unsafe fn edit(h:HWND)->Vec<u16>{
+        let n=GetWindowTextLengthW(h).clamp(0,4096);
+        let mut buf=vec![0;n as usize+1];
+        let k=GetWindowTextW(h,buf.as_mut_ptr(),n+1).max(0);
+        buf.truncate(k as usize);buf
+    }
+    fn choose(lang:Lang,zh:&'static str,en:&'static str,de:&'static str)->&'static str{
+        match lang {Lang::ZhTw=>zh,Lang::En=>en,Lang::De=>de}
+    }
+    fn lang()->Lang {with_state(|s|s.lang).unwrap_or_default()}
+    fn tr(zh:&'static str)->&'static str{
+        let lang=lang();
+        match zh {
+            "自動選庫前綴"=>choose(lang,zh,"Auto-select prefix","Auto-Präfix"),
+            "尚無新版備份執行紀錄"=>choose(lang,zh,"No run recorded by this version","Kein Lauf dieser Version erfasst"),
+            "正式 WinCC 只讀。手動只選已結段的封存庫。"=>choose(lang,zh,"Read-only WinCC. Manually select closed archives.","WinCC nur lesend. Manuell geschlossene Archive wählen."),
+            "POS 間隔（分）"=>choose(lang,zh,"POS interval (min)","POS-Intervall (Min.)"),
+            "儲存 POS 間隔"=>choose(lang,zh,"Save POS interval","POS-Intervall sichern"),
+            "WinCC 間隔（分）"=>choose(lang,zh,"WinCC interval (min)","WinCC-Intervall (Min.)"),
+            "首次時間"=>choose(lang,zh,"First run time","Erster Start"),
+            "HH:mm，留白可套用"=>choose(lang,zh,"HH:mm or blank","HH:mm oder leer"),
+            "套用 WinCC 定期排程"=>choose(lang,zh,"Apply WinCC schedule","WinCC-Zeitplan setzen"),
+            "請輸入 1–1440 的整數分鐘。"=>choose(lang,zh,"Enter a whole number from 1 to 1440.","Eine ganze Zahl von 1 bis 1440 eingeben."),
+            "調整既有間隔時請將首次時間留白，以保留原觸發時間。"=>choose(lang,zh,"Leave start blank when updating an existing interval.","Beim Ändern des Intervalls die Startzeit leer lassen."),
+            "1  POS 設定" => choose(lang,zh,"1  POS settings","1  POS-Setup"),
+            "2  WinCC 設定" => choose(lang,zh,"2  WinCC settings","2  WinCC-Setup"),
+            "3  排程設定" => choose(lang,zh,"3  Scheduling","3  Zeitplanung"),
+            "關閉只離開設定。已啟用的排程照常在背景執行；不開 CMD。" => choose(lang,zh,"Close exits settings. Enabled tasks continue without CMD.","Schließen beendet nur die Einstellungen. Aufgaben laufen weiter."),
+            "POS 設定儲存後，可安裝登入排程或立即啟動監控。" => choose(lang,zh,"Save POS settings, then install the logon task or start monitoring.","POS speichern, dann die Anmeldeaufgabe installieren oder die Überwachung starten."),
+            "立即啟動 POS" => choose(lang,zh,"Start POS now","POS jetzt starten"),
+            "重新查詢" => choose(lang,zh,"Refresh","Aktualisieren"),
+            "工作排程器" => choose(lang,zh,"Task Scheduler","Zeitplaner"),
+            "WinCC 每 15 分鐘檢查：填首次時間（HH:mm）；留白從下一分鐘開始。" => choose(lang,zh,"WinCC checks every 15 min. Enter a start time (HH:mm), or leave blank for next minute.","WinCC-Prüfung alle 15 Min. Startzeit (HH:mm); leer = nächste Minute."),
+            "建立 WinCC 定期排程" => choose(lang,zh,"Create recurring WinCC task","WinCC-Intervallaufgabe anlegen"),
+            "POS 與 WinCC 排程各自執行；設定依頁碼 1 → 2 → 3。" => choose(lang,zh,"Tasks run independently. Set up pages 1 → 2 → 3.","Aufgaben laufen getrennt. Einrichtung: Seiten 1 → 2 → 3."),
+            "正式 WinCC 只讀。手動模式請選已結段的 TagLogging Fast。" => choose(lang,zh,"WinCC is read-only. In manual mode, select closed TagLogging Fast segments.","WinCC nur lesend. Manuell nur abgeschlossene TagLogging-Fast-Segmente wählen."),
+            "資料庫完整名稱（多段以逗號分隔）" => choose(lang,zh,"Full database names (comma-separated)","Datenbanknamen (durch Kommas getrennt)"),
+            "列出資料庫" => choose(lang,zh,"List databases","Datenbanken"),
+            "備份目的資料夾（本機或 SMB UNC）" => choose(lang,zh,"Backup folder (local or SMB UNC)","Sicherungsordner (lokal oder SMB-UNC)"),
+            "瀏覽資料夾" => choose(lang,zh,"Browse folders","Ordner wählen"),
+            "32 位元 ODBC 連線字串（遮蔽；留白保留現有設定）" => choose(lang,zh,"32-bit ODBC string (masked; leave blank to keep saved value)","32-Bit-ODBC-Zeichenfolge (verdeckt; leer = Wert behalten)"),
+            "儲存設定" => choose(lang,zh,"Save settings","Einstellungen speichern"),
+            "立即備份" => choose(lang,zh,"Back up now","Jetzt sichern"),
+            "確認將待傳 ZIP 改送上方目的資料夾" => choose(lang,zh,"Send queued ZIPs to the new folder above","Wartende ZIPs an den neuen Ordner senden"),
+            "自動選庫：用唯讀帳號匯出較早的歷史（不勾選＝手動）" => choose(lang,zh,"Auto-select: export older history with a read-only account","Automatisch: ältere Historie mit Lesekonto exportieren"),
+            "本輪自動選庫：尚未執行" => choose(lang,zh,"Auto-selection: not run","Automatische Auswahl: noch nicht ausgeführt"),
+            "目前沿用舊版唯讀庫條件。按「儲存設定」可啟用新的自動歷史模式。" => choose(lang,zh,"Legacy auto-selection is active. Save settings to enable automatic history export.","Alte automatische Auswahl aktiv. Speichern aktiviert den automatischen Historienexport."),
+            "先手動驗證，再建立 Windows 工作排程。" => choose(lang,zh,"Verify a manual run before creating a task on page 3.","Erst manuell prüfen, dann auf Seite 3 eine Aufgabe anlegen."),
+            "先完成 1 POS 設定，再到 2 WinCC 設定。排程統一在第 3 頁；關閉不會建立排程。" => choose(lang,zh,"Set up 1 POS, then 2 WinCC. Manage both tasks on page 3. Closing does not create a task.","Erst 1 POS, dann 2 WinCC einrichten. Aufgaben auf Seite 3 verwalten. Schließen legt keine Aufgabe an."),
+            "選擇備份目的資料夾" => choose(lang,zh,"Choose a backup folder","Sicherungsordner auswählen"),
+            "無法啟動清單回報。" => choose(lang,zh,"Could not start status updates.","Statusmeldungen konnten nicht gestartet werden."),
+            "無法啟動資料庫查詢。" => choose(lang,zh,"Could not start the database query.","Datenbankabfrage konnte nicht gestartet werden."),
+            "正在列出目前帳號可存取的封存，尚未讀取資料表或備份。" => choose(lang,zh,"Listing accessible archives. No table data is read or backed up.","Zugängliche Archive werden aufgelistet. Keine Tabellendaten werden gelesen oder gesichert."),
+            "已建立目的資料夾並儲存設定。請先手動驗證。" => choose(lang,zh,"Folder created and settings saved. Verify with a manual backup first.","Ordner erstellt und Einstellungen gespeichert. Zuerst manuell prüfen."),
+            "目的資料夾已存在，設定已儲存。請先手動驗證。" => choose(lang,zh,"Existing folder: settings saved. Verify with a manual backup first.","Ordner vorhanden, Einstellungen gespeichert. Zuerst manuell prüfen."),
+            "本輪自動選庫：正在列出可讀的庫…" => choose(lang,zh,"Listing readable databases…","Lesbare Datenbanken werden aufgelistet …"),
+            "本輪使用手動選庫" => choose(lang,zh,"Using manual selection","Manuelle Auswahl aktiv"),
+            "未能啟動進度回報；備份未開始。" => choose(lang,zh,"Could not start status updates. No backup started.","Statusmeldungen konnten nicht gestartet werden. Keine Sicherung gestartet."),
+            "本輪結束。" => choose(lang,zh,"Backup run ended.","Sicherungslauf beendet."),
+            "本輪未完成，請查看原因。" => choose(lang,zh,"Backup incomplete; see the log.","Sicherung unvollständig; siehe Protokoll."),
+            "無法啟動備份。" => choose(lang,zh,"Could not start the backup.","Sicherung konnte nicht gestartet werden."),
+            "正在備份，請勿關閉視窗。" => choose(lang,zh,"Backup running. Keep this window open.","Sicherung läuft. Fenster geöffnet lassen."),
+            "背景清單查詢中止" => choose(lang,zh,"Database listing stopped unexpectedly","Datenbankliste unerwartet abgebrochen"),
+            "背景備份異常結束。" => choose(lang,zh,"Backup stopped unexpectedly.","Sicherung unerwartet beendet."),
+            "本輪補傳既有 ZIP，未重新選庫" => choose(lang,zh,"Retrying queued ZIPs; no new database selection","Wartende ZIPs erneut übertragen; keine neue Datenbankauswahl"),
+            "未查到（也可能是權限不足）" => choose(lang,zh,"Not found or access denied","Nicht gefunden oder kein Zugriff"),
+            "已有工作；動作不是此版 EXE，請到工作排程器核對" => choose(lang,"已有工作，請確認 EXE","Existing task: check EXE","Aufgabe vorhanden: EXE prüfen"),
+            "已停用" => choose(lang,zh,"Disabled","Deaktiviert"),
+            "已登記；下次執行請看工作排程器" => choose(lang,"已登記","Registered","Registriert"),
+            "已儲存設定" => choose(lang,zh,"Settings saved","Einstellungen gespeichert"),
+            "尚未儲存完整設定" => choose(lang,zh,"Settings incomplete","Einstellungen unvollständig"),
+            "已重新查詢排程；登記成功不等於備份完成。" => choose(lang,zh,"Task list refreshed; registration does not prove a backup succeeded.","Aufgaben aktualisiert; Registrierung bestätigt keine erfolgreiche Sicherung."),
+            "請在工作排程器核對帳號、觸發及上次執行結果。" => choose(lang,zh,"Check the account, triggers and last result in Task Scheduler.","Konto, Auslöser und letztes Ergebnis in der Aufgabenplanung prüfen."),
+            "請先安裝 POS 登入排程。" => choose(lang,zh,"First install the POS logon task.","Zuerst die POS-Anmeldeaufgabe installieren."),
+            "現有 POS 工作不指向此版或定義不同；未啟動。" => choose(lang,zh,"The POS task definition does not match this version. Not started.","Die POS-Aufgabe passt nicht zu dieser Version. Nicht gestartet."),
+            "已向排程器送出 POS 啟動要求；請在 POS 日誌確認已開始監控。" => choose(lang,zh,"POS start requested. Check the POS log for confirmation.","POS-Start angefordert. Bestätigung im POS-Protokoll prüfen."),
+            "請先在第二頁儲存 WinCC 連線設定。" => choose(lang,zh,"Save the WinCC connection on page 2 first.","Zuerst die WinCC-Verbindung auf Seite 2 speichern."),
+            "已有同名 WinCC 排程，未覆蓋；請至工作排程器調整既有工作。" => choose(lang,zh,"The task already exists and was not overwritten. Edit it in Task Scheduler.","Aufgabe vorhanden und nicht überschrieben. In der Aufgabenplanung bearbeiten."),
+            "首次時間格式為 HH:mm；也可留白。" => choose(lang,zh,"Use HH:mm for the start time, or leave it blank.","Startzeit als HH:mm eingeben oder leer lassen."),
+            "系統日期超出可排程範圍" => choose(lang,zh,"System date is outside the supported range","Systemdatum außerhalb des gültigen Bereichs"),
+            "找不到目前 Windows 帳號，未建立排程。" => choose(lang,zh,"Windows account not found. Task was not created.","Windows-Konto nicht gefunden. Aufgabe wurde nicht angelegt."),
+            "Windows 已接受建立，但尚未能讀回；請到工作排程器核對，不要重複建立。" => choose(lang,zh,"Windows accepted the task, but it could not be read back. Check Task Scheduler; do not recreate it.","Windows hat die Aufgabe angenommen, aber sie konnte nicht gelesen werden. Bitte prüfen und nicht erneut anlegen."),
+            "WinCC 排程已建立，但讀回的路徑、啟用狀態或時間有落差，請到工作排程器核對。" => choose(lang,zh,"Task was created but path, status or time differs. Check Task Scheduler.","Aufgabe erstellt, aber Pfad, Status oder Uhrzeit weichen ab. Bitte prüfen."),
+            "不明排程操作" => choose(lang,zh,"Unknown scheduling action","Unbekannte Planungsaktion"),
+            "工作排程器未接受要求。" => choose(lang,zh,"Task Scheduler did not accept the request.","Aufgabenplanung hat die Anforderung nicht angenommen."),
+            "無法執行 Windows 工作排程器。" => choose(lang,zh,"Could not run Task Scheduler.","Aufgabenplanung konnte nicht ausgeführt werden."),
+            "請先在第一頁儲存至少一組 POS 備份設定。" => choose(lang,zh,"Save at least one POS backup pair on page 1 first.","Zuerst mindestens ein POS-Sicherungspaar auf Seite 1 speichern."),
+            _=>zh
+        }
+    }
+    thread_local! {
+        static LABELS: RefCell<Vec<(HWND,&'static str)>> = const { RefCell::new(Vec::new()) };
+    }
+    unsafe fn label(hwnd:HWND,class:&str,zh:&'static str,style:u32,id:usize,rect:(i32,i32,i32,i32))->HWND {
+        let h=control(hwnd,class,tr(zh),style,id,rect);
+        if !zh.is_empty(){LABELS.with(|ls|ls.borrow_mut().push((h,zh)));}
+        h
+    }
+    fn is_pos_schedule(id:usize)->bool {
+        matches!(id,BTN_INSTALL|BTN_UNINSTALL|BTN_VERIFY)
+    }
+    unsafe fn page(selected:usize){
+        PAGE.with(|p|p.set(selected));
+        if let Some((status,result,buttons))=with_state(|s|(s.status,s.result,s.buttons.clone())){
+            for (id,h) in buttons {
+                let visible=match id { BTN_CLOSE=>selected!=WINCC_PAGE, BTN_LANG_ZH|BTN_LANG_EN|BTN_LANG_DE=>selected==SCHEDULE_PAGE, id if is_pos_schedule(id)=>selected==SCHEDULE_PAGE, _=>selected==POS_PAGE };
+                ShowWindow(h,if visible{SW_SHOW}else{SW_HIDE});
+            }
+            for h in [status,result] {ShowWindow(h,if selected==POS_PAGE{SW_SHOW}else{SW_HIDE});}
+        }
+        WINCC_UI.with(|c|{if let Some(w)=c.borrow().as_ref(){
+            for &h in &w.widgets{ShowWindow(h,if selected==WINCC_PAGE{SW_SHOW}else{SW_HIDE});}
+        }});
+        SCHEDULE_UI.with(|c|{if let Some(w)=c.borrow().as_ref(){
+            for &h in &w.widgets{ShowWindow(h,if selected==SCHEDULE_PAGE{SW_SHOW}else{SW_HIDE});}
+        }});
+        if selected==SCHEDULE_PAGE { schedule_refresh(); }
+        if selected==WINCC_PAGE {wincc_refresh_status();}
+    }
+    unsafe fn make_schedule(hwnd:HWND) {
+        let (w,h)=client_layout(hwnd);
+        let mut widgets=Vec::new();
+        let mut add=|class,label,style,id,rect| {
+            let h=self::label(hwnd,class,label,style,id,rect);widgets.push(h);h
+        };
+        let rect=schedule_inputs(w,h);
+        let row=schedule_row(w,227);
+        add("STATIC","關閉只離開設定。已啟用的排程照常在背景執行；不開 CMD。",0,0,rect[0]);
+        let status=add("STATIC","",0,0,rect[1]);
+        add("BUTTON","立即啟動 POS",WS_TABSTOP,SCHEDULE_RUN_POS,row[0]);
+        add("BUTTON","重新查詢",WS_TABSTOP,SCHEDULE_REFRESH,row[1]);
+        add("BUTTON","工作排程器",WS_TABSTOP,SCHEDULE_OPEN,row[2]);
+        add("STATIC","POS 間隔（分）",0,0,rect[2]);
+        let pos_minutes=add("EDIT","",WS_BORDER|WS_TABSTOP|ES_NUMBER as u32,249,rect[3]);
+        add("BUTTON","儲存 POS 間隔",WS_TABSTOP,SCHEDULE_SAVE_POS,rect[4]);
+        add("STATIC","WinCC 間隔（分）",0,0,rect[5]);
+        let cc_minutes=add("EDIT","",WS_BORDER|WS_TABSTOP|ES_NUMBER as u32,250,rect[6]);
+        add("STATIC","首次時間",0,0,rect[8]);
+        let time=add("EDIT","",WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL as u32,247,rect[9]);
+        add("STATIC","HH:mm，留白可套用",0,0,rect[10]);
+        add("BUTTON","套用 WinCC 定期排程",WS_TABSTOP,SCHEDULE_CREATE,rect[7]);
+        SendMessageW(time,0x00c5,5,0);
+        for h in [pos_minutes,cc_minutes]{SendMessageW(h,0x00c5,4,0);}
+        let result=add("EDIT","",ES_MULTILINE as u32|ES_READONLY as u32|WS_VSCROLL|WS_BORDER|WS_TABSTOP,248,rect[11]);
+        set_text(result,tr("POS 與 WinCC 排程各自執行；設定依頁碼 1 → 2 → 3。"));
+        let minutes=with_state(|s|fs::read_to_string(&s.config_path).ok().map(|v|parse_config(&v).0.pos_check_minutes)).flatten().unwrap_or(DEFAULT_CHECK_MINUTES);
+        let cc=with_state(|s|query_task(&*s.logger,WINCC_TASK).as_deref().and_then(read_task_minutes)).flatten().unwrap_or(DEFAULT_CHECK_MINUTES);
+        set_text(pos_minutes,&minutes.to_string());
+        set_text(cc_minutes,&cc.to_string());
+        SCHEDULE_UI.with(|c|*c.borrow_mut()=Some(ScheduleUi{widgets,status,time,pos_minutes,cc_minutes,result}));
+    }
+    fn query_task(logger:&Logger,name:&str)->Option<String>{
+        match run_schtasks(logger,&["/Query".into(),"/TN".into(),name.into(),"/XML".into()]) {
+            Some((true,xml))=>Some(xml),_=>None
+        }
+    }
+    fn read_task_minutes(xml:&str)->Option<u64>{
+        let raw=extract_xml_element(xml,"Interval")?;
+        if raw=="P1D" {return Some(1440);}
+        let mut rest=raw.strip_prefix("PT")?;
+        let mut total=0u64;
+        let mut seen=false;
+        if let Some((hours,tail))=rest.split_once('H'){
+            total=hours.parse::<u64>().ok()?.checked_mul(60)?;
+            rest=tail;
+            seen=true;
+        }
+        if let Some((minutes,tail))=rest.split_once('M'){
+            total=total.checked_add(minutes.parse().ok()?)?;
+            rest=tail;
+            seen=true;
+        }
+        if !seen || (!rest.is_empty()&&rest!="0S") {return None;}
+        parse_check_minutes(&total.to_string())
+    }
+    fn schedule_summary(xml:Option<&str>,exe:Option<&Path>,arg:&str)->String {
+        let Some(xml)=xml else{return tr("未查到（也可能是權限不足）").into()};
+        let cmd=extract_task_command(xml);
+        let matches=cmd.as_deref().zip(exe).is_some_and(|(a,b)| a.eq_ignore_ascii_case(&b.to_string_lossy()));
+        if !matches || extract_xml_element(xml,"Arguments").as_deref().map(str::trim)!=Some(arg) {
+            return tr("已有工作；動作不是此版 EXE，請到工作排程器核對").into();
+        }
+        let suffix=extract_xml_element(xml,"StartBoundary").and_then(|s|s.get(11..16).map(str::to_owned)).map(|s|choose(lang(),"（起始 {}）"," (start {})"," (Start {})").replace("{}",&s)).unwrap_or_default();
+        let settings=extract_xml_element(xml,"Settings").unwrap_or_default();
+        let state=if extract_xml_element(&settings,"Enabled").as_deref()==Some("false") {tr("已停用")} else {tr("已登記；下次執行請看工作排程器")};
+        let freq=read_task_minutes(xml).map(|m|choose(lang()," / {} 分"," / {} min"," / {} Min.").replace("{}",&m.to_string())).unwrap_or_default();
+        format!("{state}{suffix}{freq}")
+    }
+    unsafe fn schedule_refresh() {
+        let Some((ptr,dir,path))=with_state(|s|(s.logger,s.dir.clone(),s.config_path.clone())) else{return};
+        let logger=&*ptr;
+        let pos_count=configured_pairs(&path).len();
+        let win=dir.join("WinCC-Backup");
+        let saved=crate::wincc::Config::load(&win).is_ok()&&win.join("WinCC-Backup.dpapi").is_file();
+        let exe=std::env::current_exe().ok();
+        let pos=query_task(logger,AUTOSTART_TASK_NAME);
+        let cc=query_task(logger,WINCC_TASK);
+        let (pos_state, win_state)=(schedule_summary(pos.as_deref(),exe.as_deref(),"--background"),schedule_summary(cc.as_deref(),exe.as_deref(),"--wincc-run"));
+        let saved=if saved{tr("已儲存設定")}else{tr("尚未儲存完整設定")};
+        let summary=match lang(){
+            Lang::ZhTw=>format!("1 POS：已儲存 {pos_count} 組。2 WinCC：{saved}。\r\nPOS 排程：{pos_state}\r\nWinCC 排程：{win_state}"),
+            Lang::En=>format!("1 POS: {pos_count} saved pair(s). 2 WinCC: {saved}.\r\nPOS task: {pos_state}\r\nWinCC task: {win_state}"),
+            Lang::De=>format!("1 POS: {pos_count} Paar(e). 2 WinCC: {saved}.\r\nPOS-Aufgabe: {pos_state}\r\nWinCC-Aufgabe: {win_state}"),
+        };
+        SCHEDULE_UI.with(|c|if let Some(s)=c.borrow().as_ref(){set_text(s.status,&summary);});
+    }
+    unsafe fn schedule_click(id:usize) {
+        let Some((ptr,dir))=with_state(|s|(s.logger,s.dir.clone())) else{return};
+        let logger=&*ptr;
+        let result=(||->Result<String,String>{
+            match id {
+                SCHEDULE_SAVE_POS=>{
+                    let path=with_state(|s|s.config_path.clone()).ok_or("No POS config path")?;
+                    let minutes=SCHEDULE_UI.with(|c|c.borrow().as_ref().and_then(|s|parse_check_minutes(&String::from_utf16_lossy(&edit(s.pos_minutes))))).ok_or(tr("請輸入 1–1440 的整數分鐘。"))?;
+                    let mut cfg=match fs::read_to_string(&path){
+                        Ok(text)=>{let (cfg,errors)=parse_config(&text);if !errors.is_empty(){return Err(errors.join("\r\n"));} cfg},
+                        Err(e) if e.kind()==io::ErrorKind::NotFound=>default_config(),
+                        Err(e)=>return Err(e.to_string())
+                    };
+                    cfg.pos_check_minutes=minutes;
+                    save_config_atomic(&path,&cfg).map_err(|e|e.to_string())?;
+                    Ok(choose(lang(),"POS 檢查間隔已儲存：{} 分鐘。","POS check interval saved: {} min.","POS-Prüfintervall gespeichert: {} Min.").replace("{}",&minutes.to_string()))
+                }
+                SCHEDULE_REFRESH=>Ok(tr("已重新查詢排程；登記成功不等於備份完成。").into()),
+                SCHEDULE_OPEN=>std::process::Command::new("mmc.exe").arg("taskschd.msc").spawn().map(|_|tr("請在工作排程器核對帳號、觸發及上次執行結果。").into()).map_err(|e|e.to_string()),
+                SCHEDULE_RUN_POS=>{
+                    let xml=query_task(logger,AUTOSTART_TASK_NAME).ok_or(tr("請先安裝 POS 登入排程。"))?;
+                    if !verify_task_definition(&xml,&std::env::current_exe().map_err(|e|e.to_string())?,&dir).iter().all(|i|i.pass) {
+                        return Err(tr("現有 POS 工作不指向此版或定義不同；未啟動。").into());
+                    }
+                    schtasks_ok(logger,&schtasks_run_args())?;
+                    Ok(tr("已向排程器送出 POS 啟動要求；請在 POS 日誌確認已開始監控。").into())
+                }
+                SCHEDULE_CREATE=>{
+                    let work=dir.join("WinCC-Backup");
+                    let config=crate::wincc::Config::load(&work).map_err(|e|e.to_string())?;
+                    if !work.join("WinCC-Backup.dpapi").is_file() {return Err(tr("請先在第二頁儲存 WinCC 連線設定。").into());}
+                    config.verify_ui_mode(config.automatic,false).map_err(|e|e.to_string())?;
+                    let minutes=SCHEDULE_UI.with(|c|c.borrow().as_ref().and_then(|s|parse_check_minutes(&String::from_utf16_lossy(&edit(s.cc_minutes))))).ok_or(tr("請輸入 1–1440 的整數分鐘。"))?;
+                    let existing=query_task(logger,WINCC_TASK);
+                    let input=SCHEDULE_UI.with(|c|c.borrow().as_ref().map(|s|String::from_utf16_lossy(&edit(s.time))).unwrap_or_default());
+                    let now=Local::now().naive_local();
+                    let first=if input.trim().is_empty(){
+                        let next=now.checked_add_signed(chrono::Duration::minutes(1)).ok_or("Invalid clock")?;
+                        next.date().and_hms_opt(chrono::Timelike::hour(&next),chrono::Timelike::minute(&next),0).ok_or("Invalid clock")?
+                    }else{
+                        let time=schedule_time(&input).ok_or(tr("首次時間格式為 HH:mm；也可留白。"))?;
+                        let day=if now.date().and_time(time)<=now {now.date().succ_opt().ok_or(tr("系統日期超出可排程範圍"))?}else{now.date()};
+                        day.and_time(time)
+                    };
+                    let user=current_user_id().ok_or(tr("找不到目前 Windows 帳號，未建立排程。"))?;
+                    let exe=std::env::current_exe().map_err(|e|e.to_string())?;
+                    let (xml,anchor,replace)=if let Some(old)=existing {
+                        if extract_xml_element(&old,"Description").as_deref()!=Some(MANAGED_WINCC_TASK)
+                            || extract_xml_element(&old,"Arguments").as_deref()!=Some("--wincc-run")
+                            || !extract_task_command(&old).is_some_and(|v|paths_equal(&v,&exe.to_string_lossy()))
+                            || extract_xml_element(&old,"LogonType").as_deref()!=Some("InteractiveToken")
+                            || read_task_minutes(&old).is_none(){
+                            return Err(tr("已有同名 WinCC 排程，未覆蓋；請至工作排程器調整既有工作。").into());
+                        }
+                        if !input.trim().is_empty(){return Err(tr("調整既有間隔時請將首次時間留白，以保留原觸發時間。").into());}
+                        let tag=extract_xml_element(&old,"Interval").ok_or("Missing interval")?;
+                        let anchor=extract_xml_element(&old,"StartBoundary").ok_or("Missing start boundary")?;
+                        let backup=work.join(format!("WinCC-Task-Previous-{}.xml",Local::now().format("%Y%m%d-%H%M%S%.3f")));
+                        let mut f=OpenOptions::new().write(true).create_new(true).open(backup).map_err(|e|e.to_string())?;
+                        f.write_all(&encode_utf16le_bom(&old)).map_err(|e|e.to_string())?;
+                        f.sync_all().map_err(|e|e.to_string())?;
+                        (old.replacen(&format!("<Interval>{tag}</Interval>"),&format!("<Interval>PT{minutes}M</Interval>"),1),anchor,true)
+                    }else{(wincc_periodic_xml(&exe,&dir,&user,first,minutes),first.format("%Y-%m-%dT%H:%M:%S").to_string(),false)};
+                    let path=std::env::temp_dir().join(format!("wincc-schedule-{}.xml",std::process::id()));
+                    let mut file=OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e|e.to_string())?;
+                    let written=file.write_all(&encode_utf16le_bom(&xml));
+                    drop(file);
+                    let mut args=vec!["/Create".into(),"/TN".into(),WINCC_TASK.into(),"/XML".into(),path.to_string_lossy().into_owned()];
+                    if replace{args.push("/F".into());}
+                    let registered=written.map_err(|e|e.to_string()).and_then(|()|schtasks_ok(logger,&args));
+                    let _=fs::remove_file(&path);
+                    registered?;
+                    let readback=query_task(logger,WINCC_TASK).ok_or(tr("Windows 已接受建立，但尚未能讀回；請到工作排程器核對，不要重複建立。"))?;
+                    if !schedule_summary(Some(&readback),Some(&exe),"--wincc-run").starts_with(tr("已登記；下次執行請看工作排程器")) || !readback.contains(&anchor) || read_task_minutes(&readback)!=Some(minutes) {
+                        return Err(tr("WinCC 排程已建立，但讀回的路徑、啟用狀態或時間有落差，請到工作排程器核對。").into());
+                    }
+                    let first=anchor.get(..16).unwrap_or(&anchor).replace("T"," ");
+                    Ok(match lang(){
+                        Lang::ZhTw=>format!("已核對 WinCC 排程：每 {minutes} 分鐘，首次 {first}。須登入同帳號。"),
+                        Lang::En=>format!("WinCC task verified: every {minutes} minutes from {first}. Keep the same account signed in."),
+                        Lang::De=>format!("WinCC-Aufgabe geprüft: alle {minutes} Minuten ab {first}. Dasselbe Konto angemeldet lassen."),
+                    })
+                }
+                _=>Err(tr("不明排程操作").into())
+            }
+        })();
+        let message=result.unwrap_or_else(|e|format!("{}: {e}",choose(lang(),"未完成","Not completed","Nicht abgeschlossen")));
+        SCHEDULE_UI.with(|c|if let Some(s)=c.borrow().as_ref(){set_text(s.result,&message);});
+        schedule_refresh();
+    }
+    fn schtasks_ok(logger:&Logger,args:&[String])->Result<(),String>{
+        match run_schtasks(logger,args) {
+            Some((true,_))=>Ok(()),
+            Some((false,reason))=>Err(if reason.is_empty(){tr("工作排程器未接受要求。").into()}else{reason}),
+            None=>Err(tr("無法執行 Windows 工作排程器。").into())
+        }
+    }
+    fn job_status_line(s:&crate::wincc::JobStatus)->String{
+        use crate::wincc::JobStage::*;
+        let phase=match s.stage{
+            Starting=>choose(lang(),"開始執行","Starting","Startet"),
+            Checking=>choose(lang(),"檢查資料庫","Checking database","Datenbankprüfung"),
+            Exporting=>choose(lang(),"匯出資料","Exporting","Datenexport"),
+            Verifying=>choose(lang(),"核對並發佈 ZIP","Verifying ZIP","ZIP-Prüfung"),
+            Retrying=>choose(lang(),"補傳待傳 ZIP","Retrying upload","ZIP-Übertragung"),
+            Complete=>choose(lang(),"已完成，ZIP 已核對","Complete: ZIP verified","Fertig: ZIP geprüft"),
+            Skipped=>choose(lang(),"已結束，未產出新 ZIP","Ended: no new ZIP","Beendet: keine neue ZIP"),
+            Failed=>choose(lang(),"未完成，請查看日誌","Incomplete: see log","Fehlgeschlagen: siehe Log"),
+        };
+        let source=if s.scheduled{choose(lang(),"排程","Scheduled","Geplant")}else{choose(lang(),"手動","Manual","Manuell")};
+        let progress=if s.stage.terminal(){""}else{choose(lang(),"（未完成）"," (not complete)"," (nicht fertig)")};
+        format!("{source} · {phase}{progress} · {}",s.at)
+    }
+    unsafe fn wincc_refresh_status(){
+        let Some(dir)=with_state(|s|s.dir.join("WinCC-Backup"))else{return};
+        let status=crate::wincc::JobStatus::load(&dir);
+        WINCC_UI.with(|c|if let Some(w)=c.borrow_mut().as_mut(){
+            if status!=w.shown_status{
+                if let Some(status)=&status{set_text(w.job_status,&job_status_line(status));}
+                else if w.rx.is_none(){set_text(w.job_status,tr("尚無新版備份執行紀錄"));}
+                w.shown_status=status;
+            }
+        });
+    }
+    unsafe fn set_log_tail(hwnd:HWND,value:&str){
+        set_text(hwnd,value);
+        // Native EDIT: move the caret to the end and scroll it into view,
+        // without taking focus away from the form.
+        let end=GetWindowTextLengthW(hwnd).max(0) as usize;
+        SendMessageW(hwnd,0x00b1,end,end as isize); // EM_SETSEL
+        SendMessageW(hwnd,0x00b7,0,0); // EM_SCROLLCARET
+    }
+    unsafe fn make_wincc(hwnd:HWND,dir:&Path){
+        let config=crate::wincc::Config::load(&dir.join("WinCC-Backup")).ok();
+        let mut widgets=Vec::new();
+        let (w,h)=client_layout(hwnd);
+        let mut add=|class:&str,label:&'static str,style:u32,id:usize,rect| {
+            let h=self::label(hwnd,class,label,style,id,rect);widgets.push(h);h
+        };
+        add("STATIC","正式 WinCC 只讀。手動只選已結段的封存庫。",0,0,(20,51,w,26));
+        add("STATIC","自動選庫前綴",0,0,(20,81,190,26));
+        let prefix=add("EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32,253,(210,78,w-190,31));
+        set_text(prefix,config.as_ref().map(|c|c.auto_prefix.as_str()).unwrap_or(crate::wincc::DB_PREFIX));
+        SendMessageW(prefix,0x00c5,80,0);
+        add("STATIC","資料庫完整名稱（多段以逗號分隔）",0,0,(20,114,w-165,26));
+        let list=add("BUTTON","列出資料庫",WS_TABSTOP,WINCC_LIST,(w-140,110,160,33));
+        let db=add("COMBOBOX","",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWN as u32|CBS_AUTOHSCROLL as u32,231,(20,146,w,190));
+        set_text(db,&config.as_ref().map(|c|c.databases.join(",")).unwrap_or_default());
+        SendMessageW(db,CB_LIMITTEXT,4096,0);
+        SendMessageW(db,CB_SETITEMHEIGHT,usize::MAX,26);
+        SendMessageW(db,CB_SETITEMHEIGHT,0,26);
+        add("STATIC","備份目的資料夾（本機或 SMB UNC）",0,0,(20,181,w-165,27));
+        add("BUTTON","瀏覽資料夾",WS_TABSTOP,WINCC_PICK_DEST,(w-140,178,160,33));
+        let smb=add("EDIT","",WS_TABSTOP|WS_BORDER|ES_AUTOHSCROLL as u32,232,(20,212,w,30));
+        set_text(smb,&config.as_ref().map(|c|c.destination.to_string_lossy().into_owned()).unwrap_or_else(||crate::wincc::DEFAULT_SMB.to_owned()));
+        add("STATIC","32 位元 ODBC 連線字串（遮蔽；留白保留現有設定）",0,0,(20,243,w,25));
+        let secret=add("EDIT","",WS_TABSTOP|WS_BORDER|ES_PASSWORD as u32|ES_AUTOHSCROLL as u32,233,(20,269,w,30));
+        for h in [smb,secret]{SendMessageW(h,0x00c5,4096,0);}
+        let save=add("BUTTON","儲存設定",WS_TABSTOP,WINCC_SAVE,(20,301,220,37));
+        let run=add("BUTTON","立即備份",WS_TABSTOP,WINCC_RUN,(250,301,185,37));
+        let retarget=add("BUTTON","確認將待傳 ZIP 改送上方目的資料夾", WS_TABSTOP|BS_AUTOCHECKBOX as u32,235,(20,340,w,25));
+        let auto=add("BUTTON","自動選庫：用唯讀帳號匯出較早的歷史（不勾選＝手動）",WS_TABSTOP|BS_AUTOCHECKBOX as u32,236,(20,367,w,26));
+        SendMessageW(auto,0x00f1,usize::from(config.as_ref().is_some_and(|c|c.automatic)),0);
+        let auto_selection=add("EDIT","",ES_READONLY as u32|ES_AUTOHSCROLL as u32|WS_BORDER|WS_TABSTOP,237,(20,394,w,28));
+        set_text(auto_selection,tr("本輪自動選庫：尚未執行"));
+        let job_status=add("EDIT","",ES_READONLY as u32|ES_AUTOHSCROLL as u32|WS_BORDER|WS_TABSTOP,254,(20,424,w,28));
+        set_text(job_status,tr("尚無新版備份執行紀錄"));
+        let log_y=454;
+        let note=if config.as_ref().is_some_and(|c|c.automatic&&!c.auto_history) {
+            "目前沿用舊版唯讀庫條件。按「儲存設定」可啟用新的自動歷史模式。"
+        } else {
+            "先手動驗證，再建立 Windows 工作排程。"
+        };
+        let result=add("EDIT","",ES_MULTILINE as u32|ES_READONLY as u32|WS_VSCROLL|WS_BORDER|WS_TABSTOP,234,(20,log_y,w,(h-log_y-5).max(18)));
+        set_text(result,tr(note));
+        WINCC_UI.with(|c|*c.borrow_mut()=Some(WinccUi{widgets,db,smb,secret,result,retarget,auto,auto_selection,prefix,job_status,save,run,list,listing:None,rx:None,log:String::new(),shown_status:None}));
+
+    }
+    unsafe fn wincc_click(hwnd:HWND,id:usize){
+
+        if id==WINCC_PICK_DEST{
+            let field=WINCC_UI.with(|c|c.borrow().as_ref().filter(|w|w.rx.is_none()&&w.listing.is_none()).map(|w|w.smb));
+            if let Some(field)=field{
+                if let Some(folder)=rfd::FileDialog::new().set_title(tr("選擇備份目的資料夾")).pick_folder(){
+                    set_text(field,&folder.to_string_lossy());
+                }
+            }
+            return;
+        }
+        let Some(dir)=with_state(|s|s.dir.join("WinCC-Backup")) else{return;};
+        WINCC_UI.with(|c| {
+            let mut c=c.borrow_mut();let Some(w)=c.as_mut() else{return;};
+            if w.rx.is_some() || w.listing.is_some(){return;}
+            if id==WINCC_LIST{
+                let prefix=match crate::wincc::normalize_db_prefix(&String::from_utf16_lossy(&edit(w.prefix))){
+                    Ok(value)=>value,
+                    Err(e)=>{set_text(w.result,&e.to_string());return;}
+                };
+                let (tx,rx)=std::sync::mpsc::channel();
+                if SetTimer(hwnd,WINCC_TIMER,250,None)==0{set_text(w.result,tr("無法啟動清單回報。"));return;}
+                let secret=edit(w.secret);
+                let worker=std::thread::Builder::new().name("wincc-list".into()).spawn(move||{
+                    let _=tx.send(crate::wincc::list_databases(&dir,secret,&prefix).map_err(|e|e.to_string()));
+                });
+                if worker.is_err(){KillTimer(hwnd,WINCC_TIMER);set_text(w.result,tr("無法啟動資料庫查詢。"));return;}
+                w.listing=Some(rx);
+                for h in [w.save,w.run,w.list]{EnableWindow(h,0);}
+                set_text(w.result,tr("正在列出目前帳號可存取的封存，尚未讀取資料表或備份。"));
+            }else if id==WINCC_SAVE {
+                let res=(|| -> Result<bool,Box<dyn std::error::Error>> {
+                    let cfg=crate::wincc::Config::parse_with_prefix(&String::from_utf16_lossy(&edit(w.db)),&String::from_utf16_lossy(&edit(w.smb)),SendMessageW(w.auto,0x00f0,0,0)==1,&String::from_utf16_lossy(&edit(w.prefix)))?;
+                    fs::create_dir_all(&dir)?;
+                    let _lock=crate::wincc::acquire(&dir)?;
+                    let move_queue=SendMessageW(w.retarget,0x00f0,0,0)==1;
+                    let mut created=false;
+                    cfg.save(&dir,move_queue,||{
+                        created=crate::wincc::prepare_destination(&dir,&cfg.destination)?;
+                        Ok(())
+                    })?;
+                    set_text(w.prefix,&cfg.auto_prefix);
+                    SendMessageW(w.retarget,0x00f1,0,0);
+                    let mut value=edit(w.secret);set_text(w.secret,"");
+                    if !value.is_empty(){crate::wincc::save_secret(&dir,&mut value)?;}
+                    Ok(created)
+                })();
+                set_text(w.result,&match res{Ok(true)=>tr("已建立目的資料夾並儲存設定。請先手動驗證。").into(),Ok(false)=>tr("目的資料夾已存在，設定已儲存。請先手動驗證。").into(),Err(e)=>format!("{}: {e}",choose(lang(),"儲存未完成","Save failed","Speichern fehlgeschlagen"))});
+            }else if id==WINCC_RUN{
+                let checked_auto=SendMessageW(w.auto,0x00f0,0,0)==1;
+                if let Err(e)=crate::wincc::Config::load(&dir).and_then(|c|{c.verify_ui_mode(checked_auto,crate::wincc::has_pending(&dir)?)?;c.verify_ui_prefix(&String::from_utf16_lossy(&edit(w.prefix)))}){
+                    set_text(w.result,&format!("{}: {e}",choose(lang(),"未開始","Not started","Nicht gestartet")));return;
+                }
+                set_text(w.auto_selection,if checked_auto{tr("本輪自動選庫：正在列出可讀的庫…")}else{tr("本輪使用手動選庫")});
+                let (tx,rx)=std::sync::mpsc::channel();
+                if SetTimer(hwnd,WINCC_TIMER,250,None)==0{set_text(w.result,tr("未能啟動進度回報；備份未開始。"));return;}
+                let worker=std::thread::Builder::new().name("wincc-backup".into()).spawn(move||{
+                    let ok=run_wincc_job(&dir,false,|s|{let _=tx.send((None,s.into()));});
+                    let _=tx.send((Some(ok),String::new()));
+                });
+                if worker.is_err(){KillTimer(hwnd,WINCC_TIMER);set_text(w.result,tr("無法啟動備份。"));return;}
+                w.rx=Some(rx);w.log.clear();set_text(w.result,tr("正在備份，請勿關閉視窗。"));set_text(w.job_status,tr("正在備份，請勿關閉視窗。"));
+                for h in [w.save,w.run,w.list]{EnableWindow(h,0);}
+            }
+        });
+    }
+    unsafe fn wincc_poll(hwnd:HWND){
+        WINCC_UI.with(|c|{
+            let mut c=c.borrow_mut();let Some(w)=c.as_mut() else{return;};
+            if let Some(listing)=w.listing.as_ref(){
+                let res=match listing.try_recv(){
+                    Ok(v)=>v,Err(std::sync::mpsc::TryRecvError::Empty)=>return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)=>Err(tr("背景清單查詢中止").into())
+                };
+                w.listing=None;KillTimer(hwnd,WINCC_TIMER);
+                for h in [w.save,w.run,w.list]{EnableWindow(h,1);}
+                match res {
+                    Ok(names)=>{
+                        let previous=String::from_utf16_lossy(&edit(w.db));
+                        SendMessageW(w.db,CB_RESETCONTENT,0,0);
+                        for n in &names{SendMessageW(w.db,CB_ADDSTRING,0,wide(n).as_ptr() as isize);}
+                        set_text(w.db,&previous);
+                        let n=names.len();
+                        let message=match lang(){
+                            Lang::ZhTw=>format!("找到 {n} 個可存取的庫。請選擇已結段的庫再儲存；尚未備份。"),
+                            Lang::En=>format!("Found {n} accessible databases. Select closed segments and save; no backup started."),
+                            Lang::De=>format!("{n} zugängliche Datenbanken. Abgeschlossene Segmente wählen und speichern; keine Sicherung gestartet."),
+                        };
+                        set_text(w.result,&message);
+                        if !names.is_empty() && IsWindowVisible(w.db)!=0 {SendMessageW(w.db,CB_SHOWDROPDOWN,1,0);}
+                    }
+                    Err(e)=>set_text(w.result,&format!("{}: {e}",choose(lang(),"清單查詢失敗","Database listing failed","Auflisten fehlgeschlagen"))),
+                }
+                return;
+            }
+            let Some(rx)=w.rx.as_ref() else{return;};
+            loop {
+                let (done,mut line)=match rx.try_recv(){
+                    Ok(v)=>v,Err(std::sync::mpsc::TryRecvError::Empty)=>break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)=>(Some(false),tr("背景備份異常結束。").into())
+                };
+                if let Some(ok)=done{
+                    if line.is_empty(){line=if ok{tr("本輪結束。")}else{tr("本輪未完成，請查看原因。")}.into();}
+                }
+                if let Some(names)=line.strip_prefix("自動選庫結果："){set_text(w.auto_selection,&format!("{}: {names}",choose(lang(),"本輪自動選庫","Selected automatically","Automatisch ausgewählt")));}
+                if line.starts_with("補傳本機 ZIP"){set_text(w.auto_selection,tr("本輪補傳既有 ZIP，未重新選庫"));}
+                w.log.push_str(&line);w.log.push_str("\r\n");set_log_tail(w.result,&w.log);
+                if let Some(ok)=done{
+                    w.rx=None;
+                    let done_line=if ok{tr("本輪結束。")}else{tr("本輪未完成，請查看原因。")};
+                    set_text(w.job_status,done_line);
+                    KillTimer(hwnd,WINCC_TIMER);for h in [w.save,w.run,w.list]{EnableWindow(h,1);}break;}
+            }
+        });
+    }
+    unsafe fn close_page(hwnd:HWND){
+        if WINCC_UI.with(|c|c.borrow().as_ref().is_some_and(|w|w.rx.is_some()||w.listing.is_some())){page(WINCC_PAGE);return;}
+        DestroyWindow(hwnd);
+    }
     struct SettingsState {
         // Points at the caller's Logger; show() runs the message
         // loop synchronously, so the Logger outlives the window.
@@ -3735,7 +4331,8 @@ mod settings_window {
             SendMessageW(
                 hwnd,
                 WM_SETFONT_MSG,
-                GetStockObject(DEFAULT_GUI_FONT) as usize,
+                {let font=UI_FONT.with(|f|f.get());
+                 if font.is_null(){GetStockObject(DEFAULT_GUI_FONT) as usize}else{font as usize}},
                 1,
             );
         }
@@ -3775,21 +4372,9 @@ mod settings_window {
         // SAFETY: logger pointer valid for the window's lifetime
         // (see SettingsState); no RefCell borrow is held here.
         let logger = unsafe { &*logger_ptr };
-        let text = match query_autostart_command(logger) {
-            Some(Some(command)) => ui_text(lang, "status_installed_cmd")
-                .replacen("{}", AUTOSTART_TASK_NAME, 1)
-                .replacen("{}", &command, 1),
-            Some(None) => ui_text(lang, "status_installed")
-                .replacen("{}", AUTOSTART_TASK_NAME, 1),
-            None => ui_text(lang, "status_not_installed")
-                .replacen("{}", AUTOSTART_TASK_NAME, 1),
-        };
+        let _ = logger;
         let pairs = configured_pairs(&config_path);
-        let mut text = format!(
-            "{}\r\n{}",
-            text,
-            ui_text(lang, "pairs_count").replacen("{}", &pairs.len().to_string(), 1)
-        );
+        let mut text = ui_text(lang, "pairs_count").replacen("{}", &pairs.len().to_string(), 1);
         if let Some(summary) = read_last_failure(&dir) {
             text = format!(
                 "{}\r\n{}",
@@ -3801,7 +4386,10 @@ mod settings_window {
     }
 
     unsafe fn set_result(text: &str) {
-        if let Some(result) = with_state(|state| state.result) {
+        let target=if PAGE.with(|p|p.get())==SCHEDULE_PAGE{
+            SCHEDULE_UI.with(|c|c.borrow().as_ref().map(|s|s.result))
+        }else{with_state(|s|s.result)};
+        if let Some(result) = target {
             set_text(result, text);
             UpdateWindow(result);
         }
@@ -3812,6 +4400,9 @@ mod settings_window {
         for (_id, button) in buttons {
             EnableWindow(button, if enabled { 1 } else { 0 });
         }
+        SCHEDULE_UI.with(|c|if let Some(s)=c.borrow().as_ref(){
+            for &h in &s.widgets{EnableWindow(h,i32::from(enabled));}
+        });
     }
 
     unsafe fn on_button(id: usize, hwnd: HWND) {
@@ -3831,6 +4422,7 @@ mod settings_window {
         let logger = unsafe { &*logger_ptr };
         match id {
             BTN_INSTALL => {
+                if configured_pairs(&config_path).is_empty(){set_result(tr("請先在第一頁儲存至少一組 POS 備份設定。"));return;}
                 set_buttons_enabled(false);
                 set_result(ui_text(lang, "installing"));
                 let ok = install_autostart(logger);
@@ -3839,6 +4431,7 @@ mod settings_window {
                     if ok { "install_ok" } else { "install_fail" },
                 ));
                 refresh_status();
+                schedule_refresh();
                 set_buttons_enabled(true);
             }
             BTN_UNINSTALL => {
@@ -3850,6 +4443,7 @@ mod settings_window {
                     if ok { "remove_ok" } else { "remove_fail" },
                 ));
                 refresh_status();
+                schedule_refresh();
                 set_buttons_enabled(true);
             }
             BTN_VERIFY => {
@@ -3863,6 +4457,7 @@ mod settings_window {
                 ));
                 set_result(&text);
                 refresh_status();
+                schedule_refresh();
                 set_buttons_enabled(true);
             }
             BTN_RESELECT => {
@@ -4090,8 +4685,7 @@ mod settings_window {
                 // Re-label the whole window immediately.
                 set_text(
                     hwnd,
-                    &ui_text(new_lang, "title")
-                        .replacen("{}", release_version(), 1),
+                    &format!("POS2000 / WinCC Backup {}",release_version()),
                 );
                 let buttons =
                     with_state(|state| state.buttons.clone()).unwrap_or_default();
@@ -4100,7 +4694,16 @@ mod settings_window {
                         set_text(button, ui_text(new_lang, key));
                     }
                 }
+                LABELS.with(|ls|for &(h,key) in ls.borrow().iter(){set_text(h,tr(key));});
+                WINCC_UI.with(|c|if let Some(w)=c.borrow().as_ref(){
+                    if let Some(status)=&w.shown_status{set_text(w.job_status,&job_status_line(status));}else if w.rx.is_none(){set_text(w.job_status,tr("尚無新版備份執行紀錄"));}
+                    if w.log.is_empty()&&w.rx.is_none()&&w.listing.is_none(){
+                        set_text(w.auto_selection,tr("本輪自動選庫：尚未執行"));
+                        set_text(w.result,tr("先手動驗證，再建立 Windows 工作排程。"));
+                    }
+                });
                 refresh_status();
+                schedule_refresh();
                 set_result(ui_text(
                     new_lang,
                     if saved.is_ok() { "lang_switched" } else { "save_fail" },
@@ -4121,14 +4724,20 @@ mod settings_window {
     ) -> LRESULT {
         match msg {
             WM_CREATE => {
+                setup_font();
+                let (w,h)=client_layout(hwnd);
+                let third=(w-16)/3;
+                for (index,id,label) in [(0,POS_PAGE,"1  POS 設定"),(1,WINCC_PAGE,"2  WinCC 設定"),(2,SCHEDULE_PAGE,"3  排程設定")] {
+                    self::label(hwnd,"BUTTON",label,WS_TABSTOP,id,(20+index*(third+8),8,third,39));
+                }
                 let lang = with_state(|state| state.lang).unwrap_or_default();
                 let status = control(
                     hwnd,
                     "STATIC",
-                    ui_text(lang, "status_querying"),
+                    "",
                     0, // SS_LEFT
                     0,
-                    (20, 16, 540, 80),
+                    (20, 56, w, 92),
                 );
                 let mut buttons = Vec::new();
                 let label_ids: [usize; 7] = [
@@ -4141,7 +4750,8 @@ mod settings_window {
                     BTN_OPEN_LOG,
                 ];
                 for (index, id) in label_ids.iter().enumerate() {
-                    let y = 108 + (index as i32) * 42;
+                    let rect=if index<3{schedule_row(w,187)[index]}
+                      else {(20,151+(index as i32-3)*42,w-180,38)};
                     let label = button_label_key(*id)
                         .map(|key| ui_text(lang, key))
                         .unwrap_or("");
@@ -4153,7 +4763,7 @@ mod settings_window {
                             label,
                             BS_PUSHBUTTON as u32 | WS_TABSTOP,
                             *id,
-                            (20, y, 300, 36),
+                            rect,
                         ),
                     ));
                 }
@@ -4165,7 +4775,7 @@ mod settings_window {
                         ui_text(lang, "btn_close"),
                         BS_PUSHBUTTON as u32 | WS_TABSTOP,
                         BTN_CLOSE,
-                        (440, 108, 120, 36),
+                        (w-132, h-52, 152, 38),
                     ),
                 ));
                 // Language switch: native names, always readable
@@ -4186,7 +4796,7 @@ mod settings_window {
                             label,
                             BS_PUSHBUTTON as u32 | WS_TABSTOP,
                             *id,
-                            (440, 156 + (index as i32) * 40, 120, 32),
+                            (20+index as i32*112, h-52, 108, 38),
                         ),
                     ));
                 }
@@ -4211,7 +4821,7 @@ mod settings_window {
                     }
                     initial.push_str("\r\n\r\n");
                 }
-                initial.push_str(ui_text(lang, "result_initial"));
+                initial.push_str(tr("先完成 1 POS 設定，再到 2 WinCC 設定。排程統一在第 3 頁；關閉不會建立排程。"));
                 let result = control(
                     hwnd,
                     "EDIT",
@@ -4222,7 +4832,7 @@ mod settings_window {
                         | WS_BORDER
                         | WS_TABSTOP,
                     0,
-                    (20, 406, 540, 190),
+                    (20, 342, w, (h-404).max(28)),
                 );
                 SETTINGS.with(|cell| {
                     if let Some(state) = cell.borrow_mut().as_mut() {
@@ -4232,19 +4842,39 @@ mod settings_window {
                     }
                 });
                 refresh_status();
+                if let Some(dir)=with_state(|s|s.dir.clone()){make_wincc(hwnd,&dir);}
+                make_schedule(hwnd);
+                SetTimer(hwnd,WINCC_STATUS_TIMER,1000,None);
+                page(POS_PAGE);
                 0
             }
             WM_COMMAND if (wparam >> 16) & 0xffff == 0 => {
-                on_button(wparam & 0xffff, hwnd);
+                let id=wparam & 0xffff;
+                if matches!(id,POS_PAGE|WINCC_PAGE|SCHEDULE_PAGE){page(id);}
+                else if (WINCC_SAVE..=WINCC_RUN).contains(&id)||id==WINCC_LIST||id==WINCC_PICK_DEST{wincc_click(hwnd,id);}
+                else if matches!(id,SCHEDULE_CREATE|SCHEDULE_REFRESH|SCHEDULE_OPEN|SCHEDULE_RUN_POS|SCHEDULE_SAVE_POS){schedule_click(id);}
+                else if id==BTN_CLOSE{close_page(hwnd);}
+                else{on_button(id, hwnd);}
                 0
             }
+            WM_TIMER if wparam==WINCC_TIMER => {wincc_poll(hwnd);wincc_refresh_status();0}
+            WM_TIMER if wparam==WINCC_STATUS_TIMER => {if PAGE.with(|p|p.get())==WINCC_PAGE {wincc_refresh_status();}0}
             WM_CLOSE => {
-                DestroyWindow(hwnd);
+                close_page(hwnd);
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd,WINCC_TIMER);
+                KillTimer(hwnd,WINCC_STATUS_TIMER);
+                LABELS.with(|ls|ls.borrow_mut().clear());
+                WINCC_UI.with(|c|*c.borrow_mut()=None);
+                SCHEDULE_UI.with(|c|*c.borrow_mut()=None);
                 PostQuitMessage(0);
                 0
+            }
+            WM_NCDESTROY => {
+                free_font();
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -4280,9 +4910,7 @@ mod settings_window {
         unsafe {
             let instance = GetModuleHandleW(null());
             let class_name = wide("PosBackupWatcherSettings");
-            let caption = wide(
-                &ui_text(lang, "title").replacen("{}", release_version(), 1),
-            );
+            let caption=wide(&format!("POS2000 / WinCC Backup {}",release_version()));
             let class = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(wndproc),
@@ -4305,15 +4933,16 @@ mod settings_window {
                     return;
                 }
             }
+            let (x,y,width,height)=window_rect();
             let hwnd = CreateWindowExW(
                 WS_EX_CONTROLPARENT,
                 class_name.as_ptr(),
                 caption.as_ptr(),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                600,
-                648,
+                x,
+                y,
+                width,
+                height,
                 null_mut(),
                 null_mut(),
                 instance,
@@ -4366,7 +4995,7 @@ fn print_help() {
          (plain double-click, no flags) opens the settings window\n\
          first, whether a config already exists or not, so files\n\
          and folders can be added on later runs too; closing the\n\
-         window starts watching. --background (logon task) and\n\
+         window exits settings. --background (logon task) and\n\
          --watch skip the settings window and watch immediately.\n\
          \n\
          Resident from boot: --install-autostart registers a Windows\n\
@@ -4416,7 +5045,44 @@ fn print_help() {
     );
 }
 
+#[cfg(windows)]
+fn run_wincc_job(dir:&Path,scheduled:bool,mut on_status:impl FnMut(&str))->bool{
+    use crate::wincc::{JobStage,JobStatus};
+    if let Err(e)=fs::create_dir_all(dir){on_status(&format!("無法建立 WinCC 工作目錄：{e}"));return false;}
+    let log=Logger::new(dir.join("WinCC-Backup.log"),LOG_MAX_BYTES);
+    let mut event=|s:&str|{log.log(s);on_status(s);};
+    let _lock=match crate::wincc::acquire(dir){
+        Ok(lock)=>lock,
+        Err(e)=>{event(&format!("未啟動第二輪備份：{e}"));return false;}
+    };
+    let stage=|value|{if let Err(e)=JobStatus::save(value,scheduled,dir){log.log(&format!("無法儲存本輪狀態：{e}"));}};
+    stage(JobStage::Starting);
+    event("開始 WinCC 唯讀備份");
+    let res=crate::wincc::Config::load(dir).and_then(|cfg|crate::wincc::run_locked(dir,&cfg,scheduled,&mut event,stage));
+    match res {
+        Ok(true)=>{event("本輪排入的備份已核對");stage(JobStage::Complete);true},
+        Ok(false)=>{event("本輪略過；沒有新 ZIP");stage(JobStage::Skipped);true},
+        Err(e)=>{event(&format!("備份未完成：{e}"));stage(JobStage::Failed);false},
+    }
+}
 fn main() {
+    #[cfg(windows)]
+    if wants_existing_console(&std::env::args_os().skip(1).collect::<Vec<_>>()){
+        connect_existing_console();
+    }
+    #[cfg(windows)]
+    if std::env::args_os().len()==2 && std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--wincc-run")) {
+        std::process::exit(if run_wincc_job(&exe_dir().join("WinCC-Backup"),true,|_|{}){0}else{1});
+    }
+    #[cfg(windows)]
+    if std::env::args_os().len()==2 && std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--wincc-list")) {
+        let dir=exe_dir().join("WinCC-Backup");
+        let prefix=crate::wincc::Config::load(&dir).map(|c|c.auto_prefix).unwrap_or_else(|_|crate::wincc::DB_PREFIX.into());
+        match crate::wincc::list_databases(&dir,Vec::new(),&prefix) {
+            Ok(names)=>{if names.is_empty(){eprintln!("沒有可存取的 WinCC 封存庫。");} for name in names {println!("{name}");}return;},
+            Err(e)=>{eprintln!("WinCC 資料庫清單未取得：{e}");std::process::exit(1);}
+        }
+    }
     let cli = match parse_args(std::env::args().skip(1)) {
         Ok(cli) => cli,
         Err(unknown) => {
@@ -4540,7 +5206,7 @@ fn main() {
             }
         }
     }
-    if cli.settings {
+    if settings_only_launch(cli.settings,cfg!(windows),std::env::args_os().len()) {
         let resident = resident_running(&dir, &logger);
         logger.log(&format!(
             "Opening settings window (--settings; resident instance running: {}).",
@@ -4551,7 +5217,7 @@ fn main() {
     }
     let saved = saved.filter(|c| !c.pairs.is_empty());
     let need_select = configure || saved.is_none();
-    let interactive = io::IsTerminal::is_terminal(&io::stdin());
+    let interactive = (cfg!(windows) && std::env::args_os().len()==1) || io::IsTerminal::is_terminal(&io::stdin());
     let launch_mode = decide_launch(&cli, saved.is_some(), interactive);
 
     let mut config = if launch_mode == LaunchMode::SettingsThenWatch {
@@ -4757,11 +5423,9 @@ fn main() {
         ));
     }
     logger.log(&format!(
-        "Timing: active poll {}s, min sync interval {}s, idle after {}s unchanged, idle check every {}s, keep latest {} versions per file plus last-of-month for {} month(s)",
-        POLL_SECONDS,
+        "Timing: POS checks immediately, then every {}s; min sync interval {}s; keep latest {} versions per file plus last-of-month for {} month(s)",
+        config.pos_check_minutes*60,
         config.min_sync_interval.as_secs(),
-        config.idle_after.as_secs(),
-        config.idle_check_interval.as_secs(),
         KEEP_LATEST,
         config.keep_monthly_months
     ));
@@ -4830,9 +5494,8 @@ fn main() {
 
     if cli.background {
         logger.log(
-            "Background mode (--background): hiding the console window; logging continues to the log file. Stop via Task Scheduler (End task) or Task Manager.",
+            "Background mode (--background): no console window; logging continues to the log file. Stop via Task Scheduler (End task) or Task Manager.",
         );
-        hide_console_window();
     }
 
     for pair in &config.pairs {
@@ -4843,12 +5506,11 @@ fn main() {
         ));
     }
     logger.log(&format!(
-        "Each file syncs to its own folder as <FileStem>-YYYYMMDD-HHMMSS.zip, keeping latest {} versions per file plus last-of-month for {} month(s); minimum sync interval per file: {}s; idle after {}s unchanged, idle check every {}s (Ctrl+C to stop)",
+        "Each file syncs to its own folder as <FileStem>-YYYYMMDD-HHMMSS.zip, keeping latest {} versions per file plus last-of-month for {} month(s); minimum sync interval per file: {}s; source checks every {}s (Ctrl+C to stop)",
         KEEP_LATEST,
         config.keep_monthly_months,
         config.min_sync_interval.as_secs(),
-        config.idle_after.as_secs(),
-        config.idle_check_interval.as_secs()
+        config.pos_check_minutes*60
     ));
 
     // Graceful Ctrl+C: set a flag, warn about pending changes, exit
@@ -4868,7 +5530,7 @@ fn main() {
         .map(|(pair, prefix)| WatchPair {
             pair: pair.clone(),
             prefix: prefix.clone(),
-            state: PairState::fresh(&pair.source_file, Instant::now()),
+            state: PairState::fresh(Instant::now()),
             needs_initial_sync: true,
         })
         .collect();
@@ -4877,56 +5539,20 @@ fn main() {
     // changed pairs and global settings without a restart.
     let mut config_watcher = ConfigWatcher::new(config_path.clone());
     let mut config_alerts = FailureTracker::default();
-    let mut next_config_check = Instant::now() + Duration::from_secs(POLL_SECONDS);
+    let mut next_config_check = Instant::now() + Duration::from_secs(CONFIG_POLL_SECONDS);
     logger.log(
         "Config hot-reload active: changes to the config file (settings window or hand edits) are picked up within a few seconds; no restart needed.",
     );
 
-    // Startup sync: every pair immediately, regardless of throttle;
-    // sets each file's throttle clock on success.
-    for i in 0..watch.len() {
-        let pair = watch[i].pair.clone();
-        let prefix = watch[i].prefix.clone();
-        let ok = sync_one_file(&logger, &pair.source_file, &prefix, &pair.nas_folder, false, config.max_bandwidth_mbps, config.verify_nas_hash, config.keep_monthly_months);
-        note_sync_result(&logger, &dir, &config, &pair, &mut watch[i].state.alerts, ok);
-        if ok {
-            watch[i].state.last_sync = Some(Instant::now());
-        } else {
-            watch[i].state.pending = true;
-            watch[i].state.due_at =
-                Some(Instant::now() + retry_delay(config.min_sync_interval));
-            logger.log(&format!(
-                "[{}] Startup sync failed; will retry after {}s.",
-                pair.source_file.display(),
-                retry_delay(config.min_sync_interval).as_secs()
-            ));
-        }
-        watch[i].needs_initial_sync = false;
-        watch[i].state.last_seen = signature(&pair.source_file).ok();
-        watch[i].state.adaptive = AdaptiveState::new(Instant::now());
-    }
-
+    // Each pair is due once at startup. After that, the same entry point
+    // gates all scans, missing-source checks and retry starts.
     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-        // Sleep until the nearest deadline among all files (next
-        // poll, next pending sync, next idle check), in 1s slices
-        // so Ctrl+C stays responsive. No metadata is polled while
-        // sleeping; an Idle file never delays Active files.
         let now = Instant::now();
-        let mut nearest: Option<Instant> = Some(next_config_check);
-        for state in watch.iter().map(|w| &w.state) {
-            for deadline in [Some(state.adaptive.next_check), state.due_at]
-                .into_iter()
-                .flatten()
-            {
-                nearest = Some(match nearest {
-                    None => deadline,
-                    Some(current) => current.min(deadline),
-                });
-            }
-        }
+        let nearest = watch.iter().map(|w| w.state.next_check)
+            .chain([next_config_check]).min();
         let sleep_for = match nearest {
             Some(deadline) => deadline.saturating_duration_since(now),
-            None => Duration::from_secs(POLL_SECONDS),
+            None => Duration::from_secs(CONFIG_POLL_SECONDS),
         };
         let slices = sleep_for.as_secs().max(1);
         for _ in 0..slices {
@@ -4940,7 +5566,7 @@ fn main() {
         }
         let now = Instant::now();
         if now >= next_config_check {
-            next_config_check = now + Duration::from_secs(POLL_SECONDS);
+            next_config_check = now + Duration::from_secs(CONFIG_POLL_SECONDS);
             match config_watcher.poll() {
                 ConfigReload::Ready(mut new_config) => {
                     let own = own_files(&dir, &config_path);
@@ -4960,9 +5586,18 @@ fn main() {
                             "Config hot-reload: no monitorable pairs in the new config; keeping the previous configuration.",
                         );
                     } else {
-                        let outcome =
-                            merge_reloaded_pairs(watch, &new_config.pairs, Instant::now());
+                        let now=Instant::now();
+                        let outcome=merge_reloaded_pairs(watch,&new_config.pairs,now);
                         watch = outcome.watch;
+                        if config.pos_check_minutes!=new_config.pos_check_minutes {
+                            let old=Duration::from_secs(config.pos_check_minutes*60);
+                            let new=Duration::from_secs(new_config.pos_check_minutes*60);
+                            for w in &mut watch {
+                                if !w.needs_initial_sync {
+                                    if let Some(last)=w.state.next_check.checked_sub(old){w.state.next_check=last+new;}
+                                }
+                            }
+                        }
                         for pair in &outcome.added {
                             logger.log(&format!(
                                 "Config hot-reload: added pair {} -> {}; watching now, initial sync follows.",
@@ -4996,11 +5631,10 @@ fn main() {
                             logger.log("Config hot-reload: configuration valid again after previous reload failure.");
                         }
                         logger.log(&format!(
-                            "Config hot-reload applied: {} pair(s) watching; min sync interval {}s, idle after {}s, idle check {}s, keep monthly {} month(s).",
+                            "Config hot-reload applied: {} pair(s) watching; min sync interval {}s, source check {}s, keep monthly {} month(s).",
                             watch.len(),
                             config.min_sync_interval.as_secs(),
-                            config.idle_after.as_secs(),
-                            config.idle_check_interval.as_secs(),
+                            config.pos_check_minutes*60,
                             config.keep_monthly_months
                         ));
                     }
@@ -5023,220 +5657,41 @@ fn main() {
                 ConfigReload::Pending | ConfigReload::Unchanged => {}
             }
         }
-        for i in 0..watch.len() {
-            let pair = watch[i].pair.clone();
-            let label = pair.source_file.display().to_string();
-
-            // Pair added by hot-reload: initial sync promptly
-            // (stability wait inside sync_one_file), throttle
-            // clock starts from this sync.
-            if watch[i].needs_initial_sync {
-                watch[i].needs_initial_sync = false;
-                logger.log(&format!("[{}] Initial sync for newly added pair.", label));
-                let prefix = watch[i].prefix.clone();
-                let ok = sync_one_file(
-                    &logger,
-                    &pair.source_file,
-                    &prefix,
-                    &pair.nas_folder,
-                    false,
-                    config.max_bandwidth_mbps,
-                    config.verify_nas_hash,
-                    config.keep_monthly_months,
-                );
-                note_sync_result(&logger, &dir, &config, &pair, &mut watch[i].state.alerts, ok);
-                if ok {
-                    watch[i].state.last_sync = Some(Instant::now());
-                    watch[i].state.pending = false;
-                    watch[i].state.due_at = None;
-                } else {
-                    watch[i].state.pending = true;
-                    watch[i].state.due_at =
-                        Some(Instant::now() + retry_delay(config.min_sync_interval));
-                    logger.log(&format!(
-                        "[{}] Initial sync failed; retry in {}s.",
-                        label,
-                        retry_delay(config.min_sync_interval).as_secs()
-                    ));
+        for w in &mut watch {
+            let scan_started=Instant::now();
+            if !take_pos_scan(&mut w.state.next_check,scan_started,config.pos_check_minutes) { continue; }
+            let pair=&w.pair;
+            let label=pair.source_file.display();
+            logger.log(&format!("[{label}] POS source check ({}-minute cadence).",config.pos_check_minutes));
+            let observed=match signature(&pair.source_file) {
+                Ok(value)=>{w.state.missing_reported=false;value}
+                Err(e)=>{
+                    if !w.state.missing_reported {
+                        logger.log(&format!("[{label}] Source unreadable; will retry at the next scheduled check: {e}"));
+                        w.state.missing_reported=true;
+                    }
+                    continue;
                 }
-                watch[i].state.last_seen = signature(&pair.source_file).ok();
-                watch[i].state.adaptive = AdaptiveState::new(Instant::now());
+            };
+            let changed=w.needs_initial_sync || w.state.pending || w.state.last_seen.as_ref()!=Some(&observed);
+            if !changed { continue; }
+            if !w.needs_initial_sync &&
+              throttle_decision(w.state.last_sync,scan_started,config.min_sync_interval,true)!=ThrottleDecision::SyncNow {
+                w.state.pending=true;
+                logger.log(&format!("[{label}] Change recorded; copy interval not reached. Reconsider at a regular source check."));
                 continue;
             }
-
-            // Trailing / retry sync due? Fire it even with no new
-            // change. sync_one_file re-checks stability first.
-            if watch[i].state.pending {
-                if let Some(due) = watch[i].state.due_at {
-                    if now >= due {
-                        logger.log(&format!(
-                            "[{}] Throttled/coalesced sync firing now.",
-                            label
-                        ));
-                        let ok = sync_one_file(
-                            &logger,
-                            &pair.source_file,
-                            &watch[i].prefix.clone(),
-                            &pair.nas_folder,
-                            false,
-                            config.max_bandwidth_mbps,
-                            config.verify_nas_hash,
-                            config.keep_monthly_months,
-                        );
-                        note_sync_result(&logger, &dir, &config, &pair, &mut watch[i].state.alerts, ok);
-                        if ok {
-                            watch[i].state.last_sync = Some(Instant::now());
-                            watch[i].state.pending = false;
-                            watch[i].state.pending_logged = false;
-                            watch[i].state.due_at = None;
-                        } else {
-                            // Failure does not reset the throttle
-                            // window; retry after backoff.
-                            watch[i].state.due_at =
-                                Some(Instant::now() + retry_delay(config.min_sync_interval));
-                            logger.log(&format!(
-                                "[{}] Sync failed; retry in {}s.",
-                                label,
-                                retry_delay(config.min_sync_interval).as_secs()
-                            ));
-                        }
-                        watch[i].state.last_seen = signature(&pair.source_file).ok();
-                        continue;
-                    }
-                }
-            }
-
-            if !watch[i].state.adaptive.due(Instant::now()) {
-                continue;
-            }
-            match signature(&pair.source_file) {
-                Ok(sig) => {
-                    watch[i].state.missing_reported = false;
-                    if Some(sig) == watch[i].state.last_seen {
-                        if !watch[i].state.pending
-                            && watch[i].state.adaptive.on_no_change(
-                                Instant::now(),
-                                config.idle_after,
-                                config.idle_check_interval,
-                            )
-                        {
-                            logger.log(&format!(
-                                "[{}] No change for {}s; entering Idle (checking every {}s; worst-case change-detection delay in Idle is {}s).",
-                                label,
-                                config.idle_after.as_secs(),
-                                config.idle_check_interval.as_secs(),
-                                config.idle_check_interval.as_secs()
-                            ));
-                        } else if watch[i].state.pending {
-                            // Keep polling while a sync is pending.
-                            watch[i].state.adaptive.next_check =
-                                Instant::now() + Duration::from_secs(POLL_SECONDS);
-                        }
-                    } else {
-                        // Change detected: wake to Active (resetting
-                        // the no-change timer), first wait for stability.
-                        let woke = watch[i].state.adaptive.on_change(Instant::now());
-                        if woke {
-                            logger.log(&format!(
-                                "[{}] Change detected in Idle; waking to Active and syncing immediately after stability (throttle does not delay this sync).",
-                                label
-                            ));
-                        } else {
-                            logger.log(&format!("[{}] Change detected, waiting for stability...", label));
-                        }
-                        if wait_stable(&logger, &pair.source_file, &label) {
-                            watch[i].state.last_seen = signature(&pair.source_file).ok();
-                            // First sync after Idle bypasses throttle.
-                            let decision = if woke {
-                                ThrottleDecision::SyncNow
-                            } else {
-                                throttle_decision(
-                                    watch[i].state.last_sync,
-                                    Instant::now(),
-                                    config.min_sync_interval,
-                                    true,
-                                )
-                            };
-                            match decision {
-                                ThrottleDecision::SyncNow => {
-                                    let ok = sync_one_file(
-                                        &logger,
-                                        &pair.source_file,
-                                        &watch[i].prefix.clone(),
-                                        &pair.nas_folder,
-                                        true,
-                                        config.max_bandwidth_mbps,
-                                        config.verify_nas_hash,
-                                        config.keep_monthly_months,
-                                    );
-                                    note_sync_result(&logger, &dir, &config, &pair, &mut watch[i].state.alerts, ok);
-                                    if ok {
-                                        watch[i].state.last_sync = Some(Instant::now());
-                                        watch[i].state.pending = false;
-                                        watch[i].state.pending_logged = false;
-                                        watch[i].state.due_at = None;
-                                    } else {
-                                        watch[i].state.pending = true;
-                                        watch[i].state.due_at = Some(
-                                            Instant::now() + retry_delay(config.min_sync_interval),
-                                        );
-                                        logger.log(&format!(
-                                            "[{}] Sync failed; retry in {}s.",
-                                            label,
-                                            retry_delay(config.min_sync_interval).as_secs()
-                                        ));
-                                    }
-                                    watch[i].state.last_seen =
-                                        signature(&pair.source_file).ok();
-                                }
-                                ThrottleDecision::ScheduleAt(due) => {
-                                    watch[i].state.pending = true;
-                                    watch[i].state.due_at = Some(due);
-                                    if !watch[i].state.pending_logged {
-                                        let wait_secs =
-                                            due.saturating_duration_since(Instant::now()).as_secs();
-                                        let when = Local::now()
-                                            + chrono::Duration::seconds(wait_secs as i64);
-                                        logger.log(&format!(
-                                            "[{}] Change coalesced into pending sync scheduled at {} (in {}s).",
-                                            label,
-                                            when.format("%Y-%m-%d %H:%M:%S"),
-                                            wait_secs
-                                        ));
-                                        watch[i].state.pending_logged = true;
-                                    }
-                                }
-                                ThrottleDecision::Wait => {}
-                            }
-                        } else {
-                            watch[i].state.pending = true;
-                            watch[i].state.due_at =
-                                Some(Instant::now() + retry_delay(config.min_sync_interval));
-                            logger.log(&format!(
-                                "[{}] File did not settle; pending sync will retry in {}s.",
-                                label,
-                                retry_delay(config.min_sync_interval).as_secs()
-                            ));
-                            watch[i].state.last_seen = signature(&pair.source_file).ok();
-                        }
-                    }
-                }
-                Err(_) => {
-                    // SMB metadata can lag or error transiently:
-                    // not stable / retry, never panic, never sync
-                    // a partial file.
-                    if !watch[i].state.missing_reported {
-                        logger.log(&format!(
-                            "[{}] Source file missing or unreadable, waiting for it to reappear.",
-                            label
-                        ));
-                        watch[i].state.missing_reported = true;
-                    }
-                    watch[i].state.last_seen = None;
-                    watch[i].state
-                        .adaptive
-                        .on_error(Instant::now(), config.idle_check_interval);
-                }
+            w.needs_initial_sync=false;
+            let ok=sync_one_file(&logger,&pair.source_file,&w.prefix,&pair.nas_folder,false,config.max_bandwidth_mbps,config.verify_nas_hash,config.keep_monthly_months);
+            note_sync_result(&logger,&dir,&config,pair,&mut w.state.alerts,ok);
+            w.state.pending=!ok;
+            if ok {
+                w.state.last_sync=Some(scan_started);
+                // Do not consume a newer post-copy signature: an edit during
+                // or after copying must remain visible to the next scan.
+                w.state.last_seen=Some(observed);
+            } else {
+                logger.log(&format!("[{label}] Backup not completed; retry at the next regular source check."));
             }
         }
     }
@@ -5258,6 +5713,17 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    #[test]
+    fn only_explicit_cli_may_reuse_existing_console(){
+        use std::ffi::OsString;
+        assert!(!wants_existing_console(&[]));
+        for cmd in ["--settings","--background","--wincc-run"] {
+            assert!(!wants_existing_console(&[OsString::from(cmd)]));
+        }
+        for cmd in ["--version","--wincc-list","--once"] {
+            assert!(wants_existing_console(&[OsString::from(cmd)]));
+        }
+    }
     #[test]
     fn zip_name_uses_prefix_and_local_mtime() {
         let mtime = Local
@@ -5565,6 +6031,7 @@ mod tests {
                 source_file: PathBuf::from(r"D:\Backup=old\Backup.fdb"),
                 nas_folder: PathBuf::from(r"\\NAS\Share\POS2000"),
             }],
+            pos_check_minutes:DEFAULT_CHECK_MINUTES,
             min_sync_interval: Duration::from_secs(15 * 60),
             idle_after: Duration::from_secs(60 * 60),
             idle_check_interval: Duration::from_secs(5 * 60),
@@ -5682,12 +6149,7 @@ mod tests {
             ),
             ThrottleDecision::SyncNow
         );
-        assert_eq!(retry_delay(interval), Duration::from_secs(60));
-        assert_eq!(
-            retry_delay(Duration::from_secs(3)),
-            Duration::from_secs(3)
-        );
-        assert_eq!(retry_delay(Duration::ZERO), Duration::from_secs(60));
+
     }
 
     #[test]
@@ -5717,113 +6179,21 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_active_to_idle_after_60min_no_change() {
-        let start = Instant::now();
-        let idle_after = Duration::from_secs(60 * 60);
-        let idle_check = Duration::from_secs(5 * 60); // default 5 min
-        let mut state = AdaptiveState::new(start);
-        assert_eq!(state.mode, Mode::Active);
-        // No transition before 60 minutes.
-        assert!(!state.on_no_change(
-            start + Duration::from_secs(59 * 60),
-            idle_after,
-            idle_check
-        ));
-        assert_eq!(state.mode, Mode::Active);
-        // Transition at 60 minutes, exactly once.
-        assert!(state.on_no_change(start + idle_after, idle_after, idle_check));
-        assert_eq!(state.mode, Mode::Idle);
-        assert_eq!(
-            state.next_check,
-            start + idle_after + Duration::from_secs(5 * 60)
-        );
-        assert!(!state.on_no_change(
-            start + idle_after + idle_check,
-            idle_after,
-            idle_check
-        ));
-        assert_eq!(state.mode, Mode::Idle);
-    }
-
-    #[test]
-    fn adaptive_wake_on_change_returns_to_active_immediately() {
-        let start = Instant::now();
-        let idle_after = Duration::from_secs(3600);
-        let idle_check = Duration::from_secs(300);
-        let mut state = AdaptiveState::new(start);
-        assert!(state.on_no_change(start + idle_after, idle_after, idle_check));
-        // Change detected at an idle check: wake, eligible to sync
-        // immediately (caller bypasses the throttle for this sync).
-        let wake_at = start + idle_after + idle_check;
-        assert!(state.due(wake_at));
-        assert!(state.on_change(wake_at));
-        assert_eq!(state.mode, Mode::Active);
-        assert_eq!(state.last_change, wake_at);
-        assert_eq!(
-            state.next_check,
-            wake_at + Duration::from_secs(POLL_SECONDS)
-        );
-    }
-
-    #[test]
-    fn adaptive_change_in_active_resets_idle_timer() {
-        let start = Instant::now();
-        let idle_after = Duration::from_secs(3600);
-        let idle_check = Duration::from_secs(300);
-        let mut state = AdaptiveState::new(start);
-        // Change at +50 min resets the timer; +100 min is only
-        // 50 min after that change, so still Active.
-        assert!(!state.on_change(start + Duration::from_secs(50 * 60)));
-        assert!(!state.on_no_change(
-            start + Duration::from_secs(100 * 60),
-            idle_after,
-            idle_check
-        ));
-        assert_eq!(state.mode, Mode::Active);
-        // 60 min after the change: Idle.
-        assert!(state.on_no_change(
-            start + Duration::from_secs(110 * 60),
-            idle_after,
-            idle_check
-        ));
-    }
-
-    #[test]
-    fn adaptive_per_file_independence_and_defaults() {
-        let start = Instant::now();
-        let (config, errors) = parse_config(
-            "[BackupA]\nSourceFile=D:\\BackupA.fdb\nNasFolder=\\\\NAS\\Share\\A\n",
-        );
+    fn pos_scans_at_start_and_every_fifteen_minutes_without_catch_up() {
+        assert_eq!(parse_check_minutes(" 5 "),Some(5));
+        for text in ["","0","1441","2.5","-1"] {assert!(parse_check_minutes(text).is_none());}
+        let (cfg,errors)=parse_config("PosCheckMinutes=7\n");
         assert!(errors.is_empty());
-        assert_eq!(config.min_sync_interval, Duration::from_secs(900));
-        assert_eq!(config.idle_after, Duration::from_secs(3600));
-        // Idle check default is 5 minutes, not 60.
-        assert_eq!(config.idle_check_interval, Duration::from_secs(300));
-
-        let mut a = AdaptiveState::new(start);
-        let mut b = AdaptiveState::new(start);
-        // A goes idle; B keeps changing and stays Active.
-        assert!(a.on_no_change(
-            start + Duration::from_secs(3600),
-            config.idle_after,
-            config.idle_check_interval
-        ));
-        assert!(!b.on_change(start + Duration::from_secs(3600)));
-        assert_eq!(a.mode, Mode::Idle);
-        assert_eq!(b.mode, Mode::Active);
-
-        // Second-based overrides for testing.
-        let (config, _) = parse_config(
-            "IdleAfterSeconds=3\nIdleCheckIntervalSeconds=2\nMinSyncIntervalSeconds=3\n\n[BackupA]\nSourceFile=D:\\BackupA.fdb\nNasFolder=\\\\NAS\\Share\\A\n",
-        );
-        assert_eq!(config.idle_after, Duration::from_secs(3));
-        assert_eq!(config.idle_check_interval, Duration::from_secs(2));
-        assert_eq!(config.min_sync_interval, Duration::from_secs(3));
-        // User may still choose a 60-minute idle check.
-        let (config, _) = parse_config(
-            "IdleCheckIntervalMinutes=60\n\n[BackupA]\nSourceFile=D:\\BackupA.fdb\nNasFolder=\\\\NAS\\Share\\A\n",
-        );
-        assert_eq!(config.idle_check_interval, Duration::from_secs(3600));
+        assert_eq!(parse_config(&format_config(&cfg)).0.pos_check_minutes,7);
+        let start=Instant::now();
+        let mut next=start;
+        assert!(take_pos_scan(&mut next,start,15));
+        assert!(!take_pos_scan(&mut next,start+Duration::from_secs(899),15));
+        assert!(take_pos_scan(&mut next,start+Duration::from_secs(900),15));
+        assert!(!take_pos_scan(&mut next,start+Duration::from_secs(901),15));
+        assert!(take_pos_scan(&mut next,start+Duration::from_secs(5400),15));
+        assert_eq!(next,start+Duration::from_secs(6300));
+        assert!(!take_pos_scan(&mut next,start+Duration::from_secs(5400),15));
     }
 
     #[test]
@@ -6284,7 +6654,7 @@ mod tests {
 
     #[test]
     fn release_version_is_short() {
-        assert_eq!(release_version(), "0.6.1");
+        assert_eq!(release_version(), "0.8.2");
     }
 
     fn pair(source: &str, nas: &str) -> Pair {
@@ -6298,6 +6668,7 @@ mod tests {
     fn append_preserves_existing_pairs_and_global_keys() {
         let existing = Config {
             pairs: vec![pair(r"D:\A\BackupA.fdb", r"\\NAS\Share\A")],
+            pos_check_minutes:DEFAULT_CHECK_MINUTES,
             min_sync_interval: Duration::from_secs(30 * 60),
             idle_after: Duration::from_secs(90 * 60),
             idle_check_interval: Duration::from_secs(10 * 60),
@@ -6727,10 +7098,8 @@ mod tests {
                 last_seen: None,
                 last_sync: None,
                 pending: false,
-                pending_logged: false,
-                due_at: None,
-                missing_reported: false,
-                adaptive: AdaptiveState::new(Instant::now()),
+                        missing_reported: false,
+                next_check: Instant::now(),
                 alerts: FailureTracker::default(),
             },
             needs_initial_sync: false,
@@ -6745,12 +7114,10 @@ mod tests {
         let mut unchanged = watch_pair("/data/A.fdb", "/nas/A", "A");
         unchanged.state.last_sync = Some(last_sync);
         unchanged.state.pending = true;
-        unchanged.state.pending_logged = true;
-        unchanged.state.due_at = Some(due);
-        unchanged.state.adaptive.mode = Mode::Idle;
+        unchanged.state.next_check = due;
         let mut removed = watch_pair("/data/B.fdb", "/nas/B", "B");
         removed.state.pending = true;
-        removed.state.due_at = Some(now);
+
         let changed = watch_pair("/data/C.fdb", "/nas/C-old", "C");
         let outcome = merge_reloaded_pairs(
             vec![unchanged, removed, changed],
@@ -6769,15 +7136,14 @@ mod tests {
         // idle state all survive the reload (no duplicate sync).
         let a = &outcome.watch[0];
         assert_eq!(a.state.last_sync, Some(last_sync));
-        assert!(a.state.pending && a.state.pending_logged);
-        assert_eq!(a.state.due_at, Some(due));
-        assert_eq!(a.state.adaptive.mode, Mode::Idle);
+        assert!(a.state.pending);
+        assert_eq!(a.state.next_check,due);
         assert!(!a.needs_initial_sync);
         // Destination-changed pair: prompt sync to the new folder.
         let c = &outcome.watch[1];
         assert_eq!(c.pair.nas_folder, PathBuf::from("/nas/C-new"));
         assert!(c.state.pending);
-        assert_eq!(c.state.due_at, Some(now));
+
         // Added pair: initial sync scheduled; removed pair gone
         // with its pending sync cancelled.
         let d = &outcome.watch[2];
